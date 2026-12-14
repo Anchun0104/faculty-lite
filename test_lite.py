@@ -9,7 +9,7 @@ from urllib.error import HTTPError
 
 from collect import extract, run, pause_until
 from deliver import deliver, verify
-from review import packets, write, load, classify
+from review import packets, write, load, classify, compact
 
 
 def fixture(folder):
@@ -110,6 +110,16 @@ class Lite(unittest.TestCase):
         self.roster['people'][0]['identity']='另一个档案'
         self.assertNotEqual(old,packets(self.root,self.roster)['0']['token'])
         self.assertEqual(self.batch['1']['token'],packets(self.root,self.roster)['1']['token'])
+
+    def test_passages(self):
+        source=self.roster['people'][0]['sources'][0]
+        source['passages']=['number theory','classroom']
+        p=packets(self.root,self.roster)['0']
+        self.assertNotEqual(p['token'],self.batch['0']['token'])
+        self.assertEqual(compact(p)['texts'],['Test One Professor I study classroom feedback and number theory.'])
+        source['passages']=['not present']
+        with self.assertRaises(ValueError):
+            packets(self.root,self.roster)
 
     def test_multiple_sources(self):
         person=self.roster['people'][0]

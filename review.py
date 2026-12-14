@@ -76,6 +76,12 @@ def packets(folder, roster, vocab=VOCAB):
             used['block'][location] = key
             evidence.append(dict(source_url=url,sha256=meta['sha256'],fetched=meta['fetched_at'],
                                  match=source['match'],**block))
+            if 'passages' in source:
+                spans=source['passages']
+                require(isinstance(spans,list) and spans and all(
+                    isinstance(s,str) and s.strip() and s in block['text'] for s in spans),
+                    '所选证据段无法定位')
+                evidence[-1]['passages']=spans
         if len(evidence)>1:
             require(all(e['match'].strip() for e in evidence), '多档案未核实')
         require(evidence and person['type'].strip() and person['unit'].strip(), '缺身份信息')
@@ -92,6 +98,28 @@ def packets(folder, roster, vocab=VOCAB):
         result[key] = dict(key=key,school=roster['school'],name=person['name'],evidence=evidence,
                            token=fingerprint([version,roster['school'],person,evidence]))
     return result
+
+
+def sentence_context(text, quote):
+    # Check every possible location when an excerpt is repeated.
+    for match in re.finditer(re.escape(quote),text):
+        left = re.split(r'(?<=[.!?。！？])\s+',text[:match.start()])[-1]
+        right = re.split(r'(?<=[.!?。！？])\s+',text[match.end()-1:],1)[0][1:]
+        yield left + quote + right
+
+
+def compact(packet):
+    texts, sources = [], []
+    for i,e in enumerate(packet['evidence']):
+        spans = (s for quote in e['passages'] for s in sentence_context(e['text'],quote)) if 'passages' in e else [e['text']]
+        indices=[]
+        for span in dict.fromkeys(spans):
+            if span not in texts:
+                texts.append(span)
+            indices.append(texts.index(span))
+        sources.append([i,indices,e['source_url'],e['block']])
+    return dict(token=packet['token'],name=packet['name'],school=packet['school'],
+                texts=texts,sources=sources)
 
 
 def classify(packet, first, second, labels):
@@ -124,7 +152,7 @@ def classify(packet, first, second, labels):
                 require(check.get('focus')=='本人研究', '工具、背景或本人贡献待核')
                 require(isinstance(check.get('object'),str) and check['object'].strip(), '缺研究对象')
                 require(isinstance(check.get('contribution'),str), '缺研究贡献')
-                claim = ' '.join(check['contribution'].casefold().split())
+                claim = ' '.join(check['contribution'].casefold().split()).strip(' .。!！')
                 require(claim and claim not in contributions[i], '缺独立研究贡献或与前项重复')
                 claims.append(claim)
                 risks.update(context_review([v['label'] for v in record['items']],label,check['quote']))
@@ -157,13 +185,36 @@ def classify(packet, first, second, labels):
     return accepted,pending
 
 
+def reuse(batch, cards, approved, labels):
+    reused = {}
+    for key,packet in batch.items():
+        card = cards.get(key)
+        if not card or card['packet'] != packet or card['pending'] or not card['decision']['items']:
+            continue
+        if approved.get(key) != fingerprint(card):
+            continue
+        items,pending = classify(packet,card['decision'],card['review'],labels)
+        if items and not pending and all(v['level']!='低' for v in items):
+            reused[key] = {k:card[k] for k in ('decision','review')}
+    return reused
+
+
 if __name__=='__main__':
     import argparse
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('folder',type=Path)
     parser.add_argument('--vocab',type=Path,default=VOCAB)
+    parser.add_argument('--compact',action='store_true')
+    parser.add_argument('--reuse',type=Path,help='已独立验收的阶段目录，含 approved.json')
     args=parser.parse_args()
     root=args.folder
     batch=packets(root,load(root/'roster.json'),args.vocab)
-    write(root/'blind.json',batch)
+    if args.reuse:
+        from work.scholar_audit import read_table
+        table=read_table(args.vocab)
+        labels={r[table[0].index('专业方向')] for r in table[1:]}
+        reused=reuse(batch,load(args.reuse/'cards.json'),load(args.reuse/'approved.json'),labels)
+        write(root/'reused.json',reused)
+        batch={k:p for k,p in batch.items() if k not in reused}
+    write(root/'blind.json',{k:compact(p) for k,p in batch.items()} if args.compact else batch)
     print(len(batch))

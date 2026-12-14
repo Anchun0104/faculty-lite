@@ -1,8 +1,8 @@
 import unittest
 from copy import deepcopy
 
-from review import classify
-from work.scholar_audit import context_review, read_table, VOCAB
+from review import classify, compact, reuse, fingerprint
+from work.scholar_audit import context_review, read_table, review_tasks, VOCAB
 
 
 class Semantics(unittest.TestCase):
@@ -70,3 +70,27 @@ class Semantics(unittest.TestCase):
             self.assertFalse(self.check([dict(self.item('数学','mathematical modelling'),focus=focus)])[0])
         self.assertFalse(list(context_review(['数学'],'数学','I study partial differential equations')))
         self.assertFalse(list(context_review(['人工智能'],'人工智能','I develop machine learning algorithms')))
+
+    def test_group_and_reuse(self):
+        a=self.item('人工智能','I develop autonomous agents')
+        b=self.item('机器学习','I design learning algorithms')
+        a['context']='多智能体规划'
+        b['context']='学习收敛'
+        self.assertEqual(len(self.check([a,b])[0]),2)
+        b['contribution']=a['contribution']+'。'
+        self.assertEqual(self.check([a,b])[0],['人工智能'])
+        tasks=review_tasks([(2,'甲','a'),(2,'乙','b'),(2,'甲','a')])
+        self.assertEqual(tasks,{2:{'甲':['a'],'乙':['b']}})
+        p=self.packet
+        e=p['evidence'][0]
+        e.update(block=0,source_url='a')
+        p.update(name='fixture',school='fixture',evidence=[e,dict(e,source_url='b')])
+        self.assertEqual(compact(p)['texts'],[e['text']])
+        self.assertEqual(len(compact(p)['sources']),2)
+        card=dict(packet=deepcopy(p),decision=dict(token='sample',author='A',items=[a]),
+                  review=dict(token='sample',author='B',items=[a]),pending=[])
+        approved={'k':fingerprint(card)}
+        self.assertFalse(reuse({'k':p},{'k':card},{},self.labels))
+        self.assertIn('k',reuse({'k':p},{'k':card},approved,self.labels))
+        p['token']='changed'
+        self.assertFalse(reuse({'k':p},{'k':card},approved,self.labels))

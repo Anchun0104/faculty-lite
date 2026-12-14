@@ -92,6 +92,15 @@ def subject_review(tags, basis):
                 yield tag,why
 
 
+def review_tasks(semantic):
+    tasks = {}
+    for row, tag, reason in semantic:
+        reasons = tasks.setdefault(row, {}).setdefault(tag, [])
+        if reason not in reasons:
+            reasons.append(reason)
+    return tasks
+
+
 def source_files(profiles):
     by_url = defaultdict(list)
     for p in profiles:
@@ -291,6 +300,7 @@ def audit(path, vocab=VOCAB, folder=None, details=False):
                               "无效索引条数": len(invalid), "无效索引序号": invalid if details else invalid[:3]}
     return {"主表": path.name, "sha256": csv_sha, "规则sha256": digest(RULES),
             "学科语境待复核": {"行数": len({i for i, _, _ in semantic}),
+                             "按人任务": review_tasks(semantic) if details else None,
                              "标签项数": len({(i, t) for i, t, _ in semantic}),
                              "行号标签及原因": semantic if details else semantic[:5]},
             **{kind: {"行数": len({i for i, _ in pairs}), "标签数": len(pairs),
