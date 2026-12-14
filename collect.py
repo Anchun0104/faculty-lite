@@ -105,7 +105,7 @@ def extract(body, base, pattern, template=None):
                 continue
             name_sel, title_sel = '.link-name', '.type'
         elif matches(node,'.card-body'):
-            name_sel, title_sel = '.card-title', '.title'
+            name_sel, title_sel = ('.fn' if any(matches(x,'.fn') for x in node.iter()) else '.card-title'), '.title'
         elif matches(node,'.media-body'):
             name_sel, title_sel = '.media-heading', 'p'
         else:
@@ -157,12 +157,15 @@ def run(args, urls):
     folder.mkdir(parents=True, exist_ok=True)
     index = folder/'index.jsonl'
     cache, pauses, seen = {}, {}, {}
+    attempts = Counter()
     if index.exists():
         for line in index.read_text(encoding='utf-8-sig').splitlines():
             entry = json.loads(line)
             if not link('',entry['url']):
                 continue
             host = urlsplit(entry['url']).hostname
+            if entry.get('requested'):
+                attempts[entry['url']] += 1
             if 'until' in entry:
                 pauses[host] = max(pauses.get(host,0),entry['until'])
             if entry.get('status') in (401,403):
@@ -172,6 +175,7 @@ def run(args, urls):
     counts = Counter()
     opener = build_opener(ReviewRedirect)
     last = 0
+    parser_hash = sha(Path(__file__).read_bytes())
     for url in urls:
         start = time.perf_counter()
         meta = dict(url=url,final_url=url,status=None,fetched_at=None,requested=False)
@@ -192,6 +196,9 @@ def run(args, urls):
                     raise ValueError('cache checksum mismatch')
                 meta.update(status=old['status'],final_url=old['final_url'],fetched_at=old['fetched_at'],
                             encoding=old.get('encoding',args.encoding),cached=True)
+            elif attempts[url]>=3:
+                meta.update(state='未请求',reason='已达三次请求上限')
+                continue
             elif pauses.get(host,0)>time.time() or args.offline:
                 meta.update(state='未请求',reason='等待或访问限制' if host in pauses else '离线未命中')
                 continue
@@ -213,7 +220,7 @@ def run(args, urls):
             if not meta.get('cached'):
                 save(folder/meta['input'],raw)
             parse=time.perf_counter()
-            config = sha(Path(__file__).read_bytes()) + repr((args.template,args.match.pattern))
+            config = parser_hash + repr((args.template,args.match.pattern))
             meta['parser'] = config
             if meta.get('cached') and old.get('parser')==config:
                 file = old['file']
@@ -231,6 +238,11 @@ def run(args, urls):
             meta.update(parse_ms=round((time.perf_counter()-parse)*1000,3),people=len(result['people']),
                         template=args.template,blocks=len(result['text']))
             meta['state']='已提取' if result['people'] or (args.detail and result['text']) else '待检查正文或模板'
+            meta['pending']=sum(p['state']!='候选' for p in result['people'])
+            if meta['pending']:
+                meta['state']='边界待核'
+            counts['人员块']+=meta['people']
+            counts['待核块']+=meta['pending']
             if result['people']:
                 signature=tuple((p['name'],p['title'],p['url']) for p in result['people'])
                 if signature in seen:
@@ -253,7 +265,7 @@ def run(args, urls):
                 if e.code in (401,403,429,503):
                     pauses[host]=float('inf')
             e.close()
-        except (OSError,ValueError,LookupError,HTTPException) as exc:
+        except (OSError,ValueError,LookupError,HTTPException,KeyError) as exc:
             meta.update(state='失败',error=str(exc))
         finally:
             meta['ms']=round((time.perf_counter()-start)*1000,3)

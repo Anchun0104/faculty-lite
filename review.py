@@ -6,7 +6,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from collect import extract, sha
-from work.scholar_audit import RULES, VOCAB, digest, read_table, subject_review
+from work.scholar_audit import RULES, VOCAB, digest, subject_review
 
 
 def require(ok, message):
@@ -50,7 +50,7 @@ def packets(folder, roster, vocab=VOCAB):
         return meta, data['people']
 
     version = [digest(RULES),digest(vocab),digest(Path(__file__).with_name('collect.py')),
-               digest(Path(__file__)),roster['standard']]
+               digest(Path(__file__)),digest(RULES.parent/'work/scholar_audit.py'),roster['standard']]
     require(roster['standard'] and roster['school'].strip(), '缺判定版本或学校')
     used = defaultdict(dict)
     result = {}
@@ -76,6 +76,8 @@ def packets(folder, roster, vocab=VOCAB):
             used['block'][location] = key
             evidence.append(dict(source_url=url,sha256=meta['sha256'],fetched=meta['fetched_at'],
                                  match=source['match'],**block))
+        if len(evidence)>1:
+            require(all(e['match'].strip() for e in evidence), '多档案未核实')
         require(evidence and person['type'].strip() and person['unit'].strip(), '缺身份信息')
         email, home = person.get('email',''), person.get('home','')
         if email:
@@ -113,6 +115,14 @@ def classify(packet, first, second, labels):
                 require(type(n) is int and 0<=n<len(packet['evidence']), '来源越界')
                 e = packet['evidence'][n]
                 require(check['quote'] in e['text'], '本人块内无原文')
+                if check['kind']=='连续成果':
+                    works=check['works']
+                    require(len({w['id'] for w in works})>=2 and len({w['title'] for w in works})>=2,'未核实独立成果')
+                    for work in works:
+                        require(all(str(work[k]).strip() for k in ('id','title','year','role','type')),'成果信息不足')
+                        j=work['source']
+                        require(type(j) is int and 0<=j<len(packet['evidence']) and
+                                work['title'] in packet['evidence'][j]['text'],'成果题名无法定位')
                 if check['kind'] in ('本人项目','连续成果'):
                     require(check['level']!='高' and check['details'].strip(), '项目或成果需另核角色与连续性')
                 if check['level']=='低':

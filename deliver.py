@@ -48,6 +48,8 @@ def assemble(root, vocab):
                 pending.append(field+' '+p['gaps'][field])
         for issue in pending:
             issues.append([key,p['name'],issue,p['channels'],p['checked'],p['next']])
+        if pending:
+            require(p['channels'].strip() and p['next'].strip(),'缺补查记录')
         for field in ('first','checked'):
             date.fromisoformat(p[field])
         require(p['first']<=p['checked'], '核查日期异常')
@@ -180,6 +182,8 @@ def deliver(root, out, vocab=VOCAB, previous=None):
         check=report['快照检查']['逐标签复核']
         require(not check['未匹配或重复项'] and not check['无效索引条数'] and
                 not any(report[k]['标签数'] for k in ('仅岗位依据','仅单位线索')), '复核索引或依据异常')
+        blocking=set(report['异常线索'])-{'职称空白或泛称'}
+        require(not blocking, '主表异常 '+str(blocking))
         workbook(path.with_suffix('.xlsx'),rows,issues,roster,table,vocab,changes)
         report['导出秒']=perf_counter()-start
         write(stage/'audit.json',report)

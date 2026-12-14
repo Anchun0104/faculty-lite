@@ -133,6 +133,12 @@ class Lite(unittest.TestCase):
         self.assertEqual(pause_until('120',10),130)
         self.assertEqual(pause_until('Thu, 01 Jan 1970 00:03:00 GMT',10),180)
 
+    def test_empty_name(self):
+        self.args.html.write_text('<div class="card-body">Unknown</div>')
+        self.assertEqual(run(self.args,['https://example.org/empty']),1)
+        self.args.html.write_text('<div class="card-body"><div class="fn">One</div><div class="title">Prof</div></div>')
+        self.assertEqual(run(self.args,['https://example.org/fn']),0)
+
     def test_boundary(self):
         p=self.batch['0']['evidence'][0]
         self.assertEqual(p['mailto'],['a@example.org'])
