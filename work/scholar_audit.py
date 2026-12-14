@@ -11,7 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 RULES = ROOT / "海外高校学者信息采集与交付通用规则.md"
-VOCAB = Path("C:/Users/local/Downloads/海外学者信息总库_学科方向.csv")
+VOCAB = ROOT / "labels.csv"
 
 
 def digest(path):
@@ -61,6 +61,16 @@ def subject_review(tags, basis):
         for tag in ("艺术学", "设计学", "机械工程"):
             if tag in tags:
                 yield tag, "跨学科组合，逐项核对本人贡献"
+    for match in re.finditer(r"(?:^|[\s；])([^｜\n；\s]{1,50})｜[高中低]｜[^｜\n]+｜([^｜\n]+)｜", basis):
+        tag, quote = match.groups()
+        if tag not in tags:
+            continue
+        if re.search(r"\bteam (?:with|has) expertise\b", quote, re.I):
+            yield tag, "团队专长须另核本人贡献"
+        if re.search(r"\b(?:holds?|earned|received|obtained) (?:an? |h(?:is|er) )?(?:Ph\.?D|master|bachelor)",quote,re.I):
+            yield tag, "学位与当前研究分开"
+        if tag=="数学" and re.search(r"\b(?:mathematics? education|mathematics? teacher|learning of calculus|academic writing)\b",quote,re.I):
+            yield tag, "另核数学理论或方法贡献"
     # 只读该标签的原文栏，避免把其他标签的证据或解释文字当成触发词。
     for match in re.finditer(r"(?:^|[\s；])(艺术学|设计学|机械工程|材料科学)｜[高中低]｜[^｜\n]+｜([^｜\n]+)｜", basis):
         tag, quote = match.groups()
@@ -178,14 +188,18 @@ def snapshot_checks(folder, rows, details):
     return out
 
 
+def columns():
+    section = RULES.read_text(encoding="utf-8-sig").split("## 9. 主表固定字段\n")[1].split("\n## 10.")[0]
+    return re.findall(r"^\| ([^|]+?) \|", section, re.M)[1:]
+
+
 def audit(path, vocab=VOCAB, folder=None, details=False):
     table = read_table(vocab)
     col = table[0].index("专业方向")
     labels = {r[col].strip() for r in table[1:]}
     if not labels or "" in labels or len(labels) != len(table) - 1:
         raise ValueError("词表有空值、重复或无标签")
-    section = RULES.read_text(encoding="utf-8-sig").split("## 9. 主表固定字段\n")[1].split("\n## 10.")[0]
-    header = re.findall(r"^\| ([^|]+?) \|", section, re.M)[1:]
+    header = columns()
     data = read_table(path)
     if len(header) != 21 or not data or data[0] != header:
         raise ValueError("表头与规则第 9 节不符")

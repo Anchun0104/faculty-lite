@@ -1,0 +1,202 @@
+"""Create a new local delivery directory. Recheck the evidence on every export."""
+import argparse
+import csv
+import json
+import re
+from datetime import date
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import perf_counter
+
+from review import classify, load, packets, require, write
+from work.scholar_audit import RULES, VOCAB, audit, columns, digest, read_table
+
+
+def assemble(root, vocab):
+    roster = load(root/'roster.json')
+    batch = packets(root,roster,vocab)
+    table = read_table(vocab)
+    labels = {r[table[0].index('专业方向')] for r in table[1:]}
+    first, second = [load(root/file) for file in ('decision.json','review.json')]
+    require(set(first)==set(second)==set(batch) and batch, '冻结名册与判定不一致')
+    rows, reviews, issues, cards = [], [], [], {}
+    for i,p in enumerate(roster['people'],2):
+        key = p['key']
+        packet = batch[key]
+        sources = packet['evidence']
+        entry = sources[0]
+        items, pending = classify(packet,first[key],second[key],labels)
+        basis, urls = [], []
+        for v in items:
+            e = sources[v['source']]
+            url = e['source_url']
+            urls.append(url)
+            reason = v['reason']
+            if v['level']=='低':
+                reason = '推断，'+reason+'，'+v['limit']
+                pending.append(v['label']+' 低置信度，'+v['limit'])
+            require(not re.search('[｜\r\n]',reason), '短理由不能分行或包含分隔符')
+            basis.append('｜'.join([v['label'],v['level'],reason]))
+            reviews.append(dict(row=i,person=key,label=v['label'],level=v['level'],
+                                decision='decision.json#'+key,review='review.json#'+key,
+                                evidence=e['sha256'],locator=f"{url} block {e['block']}",result='通过'))
+        email = p.get('email','')
+        email_url = next((e['source_url'] for e in sources if email and email in e['mailto']),'')
+        level = min((v['level'] for v in items),key=['低','中','高'].index,default='待核查')
+        for field,missing in [('邮箱',not email),('职称',not entry['title']),('学科方向',not items)]:
+            if missing:
+                pending.append(field+' '+p['gaps'][field])
+        for issue in pending:
+            issues.append([key,p['name'],issue,p['channels'],p['checked'],p['next']])
+        for field in ('first','checked'):
+            date.fromisoformat(p[field])
+        require(p['first']<=p['checked'], '核查日期异常')
+        row = [p['name'],entry['title'],p['type'],roster['school'],p['unit'],p.get('department',''),
+               p.get('campus',''),email,email_url,'官方明确公开' if email else p['email_status'],
+               p.get('home',''),'；'.join(dict.fromkeys(v['topic'] for v in items)),
+               '；'.join(v['label'] for v in items),'\n'.join(basis),level,'\n'.join(dict.fromkeys(urls)),
+               p.get('id',''),entry['source_url'],p['first'],p['checked'],p.get('notes','')]
+        rows.append(row)
+        cards[key] = dict(packet=packet,decision=first[key],review=second[key],pending=pending,row=row)
+    return rows,reviews,issues,cards,roster,table
+
+
+def safe(rows):
+    for row in rows:
+        for value in row:
+            if isinstance(value,str):
+                require(len(value)<=32767 and not value.lstrip().startswith(('=','+','-','@')), '公式风险或单元格过长')
+
+
+def workbook(path, rows, issues, roster, table, vocab, changes):
+    from openpyxl import Workbook, load_workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+    book = Workbook()
+    book.remove(book.active)
+
+    def sheet(name, header, data, widths):
+        ws = book.create_sheet(name)
+        safe(data)
+        ws.append(header)
+        for row in data:
+            ws.append(row)
+        for row in ws:
+            for c in row:
+                c.alignment = Alignment(wrap_text=True,vertical='top')
+                if c.row==1:
+                    c.fill = PatternFill('solid',fgColor='164460')
+                    c.font = Font(color='FFFFFF',bold=True)
+                elif isinstance(c.value,str) and re.fullmatch(r'https?://\S+',c.value):
+                    c.hyperlink = c.value
+                    c.style = 'Hyperlink'
+        for j,width in enumerate(widths,1):
+            ws.column_dimensions[get_column_letter(j)].width = width
+        ws.freeze_panes='B2'
+        ws.auto_filter.ref=ws.dimensions
+        return ws
+
+    sheet('学者信息',columns(),rows,[24,32,14,32,28,28,15,32,40,18,40,44,24,50,14,40,22,40,14,14,32])
+    tags = sheet('学科分类',table[0]+['人数（多标签分别计）'],table[1:],[24,64,24])
+    for i in range(2,len(table)+1):
+        tags.cell(i,3,f'=COUNTIF(学者信息!M:M,A{i})+COUNTIF(学者信息!M:M,A{i}&"；*")+COUNTIF(学者信息!M:M,"*；"&A{i})+COUNTIF(学者信息!M:M,"*；"&A{i}&"；*")')
+    sheet('覆盖说明',['单位','入口','状态','数量','排除范围','缺口'],roster['coverage'],[24,48,24,14,32,40])
+    sheet('待核查清单',['人员键','姓名','问题及原因','已查渠道及线索','核查日','下一步'],
+          issues or [['','无记录']],[20,22,44,42,16,32])
+    sheet('来源与规则',['项目','说明'],[['学校',roster['school']],['官方入口',rows[0][17]],
+          ['规则 SHA256',digest(RULES)],['词表 SHA256',digest(vocab)],['收录','核实当前教学或研究职责'],
+          ['邮箱','本人公开地址'],['分类','按主线逐项复核，完整依据见本地证据卡'],
+          ['日期','首次采集及实际核查日期'],['范围',roster['scope']]],[22,75])
+    metrics = {'人数':'COUNTA(学者信息!A:A)-1','邮箱完整率':'(COUNTA(学者信息!H:H)-1)/B2',
+               '方向非空率':'(COUNTA(学者信息!M:M)-1)/B2',
+               '至少一项高中置信度':'(COUNTIF(学者信息!N:N,"*｜高｜*")+COUNTIF(学者信息!N:N,"*｜中｜*")-COUNTIFS(学者信息!N:N,"*｜高｜*",学者信息!N:N,"*｜中｜*"))/B2',
+               **{v:f'COUNTIF(学者信息!O:O,"{v}")' for v in ('高','中','低','待核查')},
+               '90%目标人数':'ROUNDUP(B2*0.9,0)'}
+    summary = sheet('汇总',['指标','值'],[[name] for name in metrics]+[['待核查人数（导出时）',len({r[0] for r in issues})],
+                    ['访问失败情况',roster['failures']],['验收边界','非空率不代表有效填充率，须另核语义及覆盖']],[30,48])
+    for i,formula in enumerate(metrics.values(),2):
+        summary.cell(i,2,'='+formula)
+        if i in (3,4,5):
+            summary.cell(i,2).number_format='0.00%'
+    if changes is not None:
+        sheet('本次变更',['人员键','学校','字段','旧值','新值','原因','证据 URL','变更日期'],
+              changes or [['无变更']],[22,30,20,42,42,36,48,18])
+    book.save(path)
+    check = load_workbook(path,read_only=True)
+    try:
+        require([[v if v is not None else '' for v in r] for r in check['学者信息'].values]==[columns(),*rows],
+                'XLSX 回读不一致')
+    finally:
+        check.close()
+
+
+def verify(root, out, vocab=VOCAB):
+    from openpyxl import load_workbook
+    rows,reviews,issues,cards,roster,table = assemble(root,vocab)
+    path, = out.glob('*.csv')
+    require(load(out/'cards.json')==cards, '证据卡不一致')
+    require(read_table(path)==[columns(),*rows], '主表与原始证据不一致')
+    signature=digest(path)
+    require(load(out/'label_reviews.json')==[dict(r,csv_sha256=signature) for r in reviews], '索引不一致')
+    book=load_workbook(path.with_suffix('.xlsx'),read_only=True)
+    try:
+        require([[v if v is not None else '' for v in r] for r in book['学者信息'].values]==[columns(),*rows],
+                '工作簿与原始证据不一致')
+    finally:
+        book.close()
+    return dict(rows=len(rows),labels=len(reviews),pending=len(issues))
+
+
+def deliver(root, out, vocab=VOCAB, previous=None):
+    start=perf_counter()
+    rows,reviews,issues,cards,roster,table = assemble(root,vocab)
+    safe(rows)
+    changes=None
+    if previous:
+        old=load(previous/'cards.json')
+        require(all(c['row'][3]==roster['school'] for c in old.values()),'基线学校不符')
+        changes=[]
+        for key in sorted(set(old)|set(cards)):
+            before=old[key]['row'] if key in old else ['']*21
+            after=cards[key]['row'] if key in cards else ['']*21
+            for field,a,b in zip(columns(),before,after,strict=True):
+                if a!=b:
+                    changes.append([key,roster['school'],field,a,b,*roster['changes'][key]])
+    name=roster['school']+'_学者信息库_'+('学科复核_' if previous else '')+date.today().isoformat()
+    require(not re.search(r'[\\/:*?"<>|]',name),'学校名包含非法路径字符')
+    out.parent.mkdir(parents=True,exist_ok=True)
+    require(not out.exists(),'输出目录已存在')
+    with TemporaryDirectory(dir=out.parent) as tmp:
+        stage=Path(tmp)/'result'
+        stage.mkdir()
+        path=stage/(name+'.csv')
+        with path.open('x',encoding='utf-8-sig',newline='') as f:
+            csv.writer(f).writerows([columns(),*rows])
+        require(read_table(path)==[columns(),*rows],'CSV 回读不一致')
+        signature=digest(path)
+        write(stage/'label_reviews.json',[dict(r,csv_sha256=signature) for r in reviews])
+        write(stage/'cards.json',cards)
+        report=audit(path,vocab,stage,True)
+        check=report['快照检查']['逐标签复核']
+        require(not check['未匹配或重复项'] and not check['无效索引条数'] and
+                not any(report[k]['标签数'] for k in ('仅岗位依据','仅单位线索')), '复核索引或依据异常')
+        workbook(path.with_suffix('.xlsx'),rows,issues,roster,table,vocab,changes)
+        report['导出秒']=perf_counter()-start
+        write(stage/'audit.json',report)
+        stage.rename(out)
+    return report
+
+
+if __name__=='__main__':
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('root',type=Path)
+    parser.add_argument('out',type=Path)
+    parser.add_argument('--verify',action='store_true')
+    parser.add_argument('--previous',type=Path)
+    parser.add_argument('--vocab',type=Path,default=VOCAB)
+    args=parser.parse_args()
+    if args.verify:
+        print(verify(args.root,args.out,args.vocab))
+        raise SystemExit(0)
+    result=deliver(args.root,args.out,args.vocab,args.previous)
+    print(json.dumps({k:result[k] for k in ('数据行','标签项','非空占比','异常线索','重复线索')},ensure_ascii=False))

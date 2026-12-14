@@ -1,0 +1,7 @@
+*
+!/.gitignore
+!/*.md
+!/labels.csv
+!/*.py
+!/work/
+!/work/*.py

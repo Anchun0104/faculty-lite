@@ -1,0 +1,141 @@
+"""Build blind packets and join two independent assessments to verified local sources."""
+import json
+import re
+from collections import defaultdict
+from functools import lru_cache
+from pathlib import Path
+
+from collect import extract, sha
+from work.scholar_audit import RULES, VOCAB, digest, read_table, subject_review
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def load(path):
+    return json.loads(path.read_text(encoding='utf-8-sig'))
+
+
+def fingerprint(obj):
+    return sha(json.dumps(obj, sort_keys=True, ensure_ascii=False).encode())
+
+
+def write(path, obj):
+    with path.open('x', encoding='utf8') as f:
+        json.dump(obj, f, ensure_ascii=False, indent=2)
+
+
+def packets(folder, roster, vocab=VOCAB):
+    index = {}
+    for line in (folder/'index.jsonl').read_text(encoding='utf-8-sig').splitlines():
+        item = json.loads(line)
+        if item.get('file'):
+            index[item['file']] = item
+
+    @lru_cache(maxsize=32)
+    def page(file):
+        require(file in index, '未登记快照')
+        meta = index[file]
+        require(re.fullmatch(r'[0-9a-f]{64}\.json',file) and digest(folder/file)+'.json'==file,'解析快照异常')
+        saved=load(folder/file)
+        require(all(saved[k]==meta[k] for k in ('url','final_url','sha256','template','encoding')), '索引与快照不符')
+        path = (folder/meta['input']).resolve()
+        require(path.is_relative_to(folder.resolve()), '快照路径越界')
+        raw = path.read_bytes()
+        require(sha(raw)==meta['sha256'], '原页哈希异常')
+        data = extract(raw.decode(meta['encoding']), meta['final_url'], re.compile(''), meta['template'])
+        require(data['people']==saved['people'],'解析版本不符，请重跑缓存')
+        return meta, data['people']
+
+    version = [digest(RULES),digest(vocab),digest(Path(__file__).with_name('collect.py')),
+               digest(Path(__file__)),roster['standard']]
+    require(roster['standard'] and roster['school'].strip(), '缺判定版本或学校')
+    used = defaultdict(dict)
+    result = {}
+    for person in roster['people']:
+        used['names'].setdefault(person['name'].casefold(),[]).append(person)
+    for group in used['names'].values():
+        if len(group)>1:
+            require(all(p.get('distinct','').strip() for p in group),'同名待核，缺区分依据')
+    for person in roster['people']:
+        key = person['key']
+        require(key.strip() and key not in result and person['identity'].strip(), '身份键或核对依据异常')
+        evidence = []
+        for source in person['sources']:
+            meta, blocks = page(source['file'])
+            i = source['block']
+            require(type(i) is int and 0<=i<len(blocks), '人员块越界')
+            block = blocks[i]
+            require(block['state']=='候选' and block['name']==person['name'], '姓名不符或多人块')
+            require(source['match'].strip(), '缺本人关联')
+            url = meta['final_url']
+            location = (url,meta['sha256'],i)
+            require(location not in used['block'], '人员块重复归属')
+            used['block'][location] = key
+            evidence.append(dict(source_url=url,sha256=meta['sha256'],fetched=meta['fetched_at'],
+                                 match=source['match'],**block))
+        require(evidence and person['type'].strip() and person['unit'].strip(), '缺身份信息')
+        email, home = person.get('email',''), person.get('home','')
+        if email:
+            require(any(email in e['mailto'] for e in evidence), '邮箱不在本人块')
+        if home:
+            require(any(home==e['source_url'] for e in evidence[1:]),
+                    '缺本人详情页')
+        for field, value in [('email',email),('home',home),('id',person.get('id',''))]:
+            if value:
+                require(value.casefold() not in used[field], '跨人冲突 '+field)
+                used[field][value.casefold()] = key
+        result[key] = dict(key=key,school=roster['school'],name=person['name'],evidence=evidence,
+                           token=fingerprint([version,roster['school'],person,evidence]))
+    return result
+
+
+def classify(packet, first, second, labels):
+    accepted, pending = [], []
+    for record in (first,second):
+        require(record['token']==packet['token'] and record['author'].strip(), '身份、证据或版本已变化')
+        tags = [v['label'] for v in record['items']]
+        require(len(set(tags))==len(tags)<=3 and set(tags)<=labels, '标签异常')
+    require(first['author'].strip().casefold()!=second['author'].strip().casefold(), '不能自审')
+    other = {v['label']:v for v in second['items']}
+    for item in first['items']:
+        label = item['label']
+        peer = other.pop(label,None)
+        try:
+            require(peer and peer['level']==item['level'] and item['level'] in ('高','中','低'), '两次判断不一致')
+            for check in (item,peer):
+                require(check['result']=='通过' and check['kind'] in ('本人研究陈述','个人研究字段','本人项目','连续成果'),
+                        '证据资格待核')
+                require(all(check[k].strip() for k in ('role','topic','reason','quote','limit','time')), '缺复核信息')
+                n = check['source']
+                require(type(n) is int and 0<=n<len(packet['evidence']), '来源越界')
+                e = packet['evidence'][n]
+                require(check['quote'] in e['text'], '本人块内无原文')
+                if check['kind'] in ('本人项目','连续成果'):
+                    require(check['level']!='高' and check['details'].strip(), '项目或成果需另核角色与连续性')
+                if check['level']=='低':
+                    require(check['limit'] not in ('无','无局限','无明显局限'), '缺推断限制')
+            require(item['source']==peer['source'], '证据来源不同，须裁决')
+            basis = '｜'.join([label,item['level'],item['kind'],item['quote'],'','',''])
+            risks = [(tag,why) for tag,why in subject_review([v['label'] for v in first['items']],basis) if tag==label]
+            if risks:
+                require(all(v.get('context','').strip() for v in (item,peer)), '需语境复核')
+            accepted.append(item)
+        except (KeyError,ValueError) as exc:
+            pending.append(label+' '+str(exc))
+    pending.extend(label+' 仅复核提出' for label in other)
+    return accepted,pending
+
+
+if __name__=='__main__':
+    import argparse
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('folder',type=Path)
+    parser.add_argument('--vocab',type=Path,default=VOCAB)
+    args=parser.parse_args()
+    root=args.folder
+    batch=packets(root,load(root/'roster.json'),args.vocab)
+    write(root/'blind.json',batch)
+    print(len(batch))
