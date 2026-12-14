@@ -1,0 +1,302 @@
+"""只读检查学者主表与本次快照。行号按 CSV 逻辑记录，从表头 1 起计。"""
+import argparse
+import csv
+import hashlib
+import html
+import json
+import re
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+RULES = ROOT / "海外高校学者信息采集与交付通用规则.md"
+VOCAB = Path("C:/Users/local/Downloads/海外学者信息总库_学科方向.csv")
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def read_table(path):
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        return list(csv.reader(handle, strict=True))
+
+
+def read_snapshot(folder, name):
+    if folder is None or not (folder / name).is_file():
+        return None
+    data = json.loads((folder / name).read_text(encoding="utf-8-sig"))
+    if not isinstance(data, list) or any(not isinstance(r, dict) for r in data):
+        raise ValueError(f"{name} 需要适配为对象数组")
+    return data
+
+
+def normalized(text):
+    return re.sub(r"\s+", "", html.unescape(text)).casefold()
+
+
+def unsupported_basis(row):
+    """只匹配完整标签后的证据类型。旧表使用换行、分号或空格分隔不同标签。"""
+    for tag in dict.fromkeys(row[12].split("；")):
+        if not tag:
+            continue
+        start = r"(?:^|[\s；])" + re.escape(tag)
+        pipe = (r"｜[高中低]｜(?:当前(?:具体)?学术(?:岗位|职称)|仅职称|仅岗位|"
+                r"当前学术职称的保守推断|当前职称（官方个人页）)(?:（低置信度推断）)?｜")
+        if re.search(start + pipe, row[13]) or re.search(
+                start + r"：低（职称/研究岗位标题(?:，推断)?）(?:，推断)?：", row[13]):
+            yield tag, "仅岗位依据"
+        if re.search(start + r"：低（系或研究中心线索，推断）：", row[13]):
+            yield tag, "仅单位线索"
+
+
+def appointment_only(row):
+    return (label for label, kind in unsupported_basis(row) if kind == "仅岗位依据")
+
+
+def subject_review(tags, basis):
+    """返回须回查的语境，不按组合频率或单词增删标签。"""
+    if "机械工程" in tags and ("艺术学" in tags or "设计学" in tags):
+        for tag in ("艺术学", "设计学", "机械工程"):
+            if tag in tags:
+                yield tag, "跨学科组合，逐项核对本人贡献"
+    # 只读该标签的原文栏，避免把其他标签的证据或解释文字当成触发词。
+    for match in re.finditer(r"(?:^|[\s；])(艺术学|设计学|机械工程|材料科学)｜[高中低]｜[^｜\n]+｜([^｜\n]+)｜", basis):
+        tag, quote = match.groups()
+        if tag not in tags:
+            continue
+        if tag == "艺术学" and re.search(r"\b(?:ceramics?|fib(?:er|re)s?|metals?)\b", quote, re.I):
+            yield tag, "区分材料性质与艺术创作"
+        if tag == "设计学" and re.search(r"\b(?:study|experimental|trial|structur(?:e|al)|molecular|mechanical) design\b", quote, re.I):
+            yield tag, "区分研究方法、工程设计与设计学贡献"
+        if tag == "材料科学" and re.search(r"\b(?:design|marketing|promotional|teaching|educational) materials\b", quote, re.I):
+            yield tag, "区分设计、宣传或教学资料与材料科学"
+        if tag == "机械工程":
+            if re.search(r"\b(?:game mechanics|mechanics of (?:identity|language|writing|communication|storytelling))\b", quote, re.I):
+                yield tag, "区分运作机制与机械工程"
+            if re.search(r"\bmechanical engineering (?:congress|conference|symposium)\b", quote, re.I):
+                yield tag, "会议名称不能证明本人研究主线"
+
+
+def source_files(profiles):
+    by_url = defaultdict(list)
+    for p in profiles:
+        url = p.get("profileUrl")
+        if not url:
+            continue
+        if p.get("rawFile") and p.get("rawSha256"):
+            by_url[url].append((Path(p["rawFile"]), p["rawSha256"].lower()))
+        elif p.get("profileRawFile") and p.get("profileHtmlSha256"):
+            path = Path(p["profileRawFile"])
+            if not path.is_absolute() and len(path.parts) == 1:
+                path = Path("raw_profiles") / path
+            by_url[url].append((path, p["profileHtmlSha256"].lower()))
+    for p in profiles:
+        if not p.get("profileUrl") and p.get("url") and p.get("rawFile") and p.get("htmlSha256"):
+            by_url[p["url"]].append((Path(p["rawFile"]), p["htmlSha256"].lower()))
+    return by_url
+
+
+def verified_body(folder, item):
+    path, expected = item
+    path = (path if path.is_absolute() else folder / path).resolve()
+    if not path.is_relative_to(folder.resolve()) or not path.is_file():
+        return None
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected:
+        return None
+    return data.decode("utf-8", errors="replace")
+
+
+def excerpt_checks(folder, profiles, rows, details):
+    by_url = source_files(profiles)
+    if not by_url:
+        return "未检查，缺少原始页面与哈希映射"
+    found = skipped = 0
+    missing, invalid = [], set()
+    for i, row in rows.items():
+        tags = row[12].split("；") if row[12] else []
+        lines = row[13].splitlines()
+        if len(lines) != len(tags) or len(by_url.get(row[10], [])) != 1:
+            skipped += len(tags)
+            continue
+        if not tags:
+            continue
+        body = verified_body(folder, by_url[row[10]][0])
+        if body is None:
+            invalid.add(i)
+            skipped += len(tags)
+            continue
+        text = normalized(re.sub(r"<[^>]+>", "", body))
+        for tag, line in zip(tags, lines):
+            parts = line.split("｜")
+            if len(parts) != 7 or parts[0] != tag or parts[6] != row[10] or not parts[3].strip():
+                skipped += 1
+                continue
+            quote = normalized(parts[3]).rstrip("….")
+            if not quote:
+                skipped += 1
+            elif quote in text:
+                found += 1
+            else:
+                missing.append((i, tag))
+    return {"匹配项": found, "未匹配项": len(missing), "跳过项": skipped,
+            "未匹配定位": missing if details else missing[:3],
+            "路径或哈希异常行数": len(invalid), "异常行号": sorted(invalid) if details else sorted(invalid)[:3]}
+
+
+def snapshot_checks(folder, rows, details):
+    out = {}
+    profiles = read_snapshot(folder, "profile_records.json")
+    if profiles is None and folder and (folder / "index.jsonl").is_file():
+        profiles = []
+        with (folder / "index.jsonl").open(encoding="utf-8-sig") as index:
+            for line in index:
+                item = json.loads(line)
+                if (item.get("file") and item.get("input") and item.get("status") == 200 and item.get("url")
+                        and item["url"] == item.get("final_url") and item.get("sha256")):
+                    profiles.append(dict(profileUrl=item["url"], rawFile=item["input"], rawSha256=item["sha256"]))
+    out["个人页摘录文本比对"] = excerpt_checks(folder, profiles or [], rows, details)
+    if profiles and all(isinstance(p.get("profileUrls"), list) for p in profiles):
+        sizes = [len(set(p["profileUrls"])) for p in profiles]
+        groups = sorted(((i, n) for i, n in enumerate(sizes, 1) if n > 1),
+                        key=lambda pair: -pair[1])
+        out["多链接身份簇"] = {"组数": len(groups), "涉及链接数之和": sum(n for _, n in groups),
+                             "档案序号与链接数": groups if details else groups[:3]}
+    else:
+        out["多链接身份簇"] = "未检查，缺少可用的合并前后映射"
+    failures = read_snapshot(folder, "fetch_failures.json")
+    if failures is not None and all("status" in r and
+                                    ("error" in r or "attempts" in r) for r in failures):
+        bad = [i for i, r in enumerate(failures, 1)
+               if (r.get("error") == "reuse_only_unfetched" or r.get("attempts") == 0)
+               and not r.get("cached") and r["status"] not in (None, "", 0, "0")]
+        out["未请求却记状态码"] = {"条数": len(bad), "失败记录序号": bad if details else bad[:3]}
+    else:
+        out["未请求却记状态码"] = "未检查，缺少可用的请求记录"
+    return out
+
+
+def audit(path, vocab=VOCAB, folder=None, details=False):
+    table = read_table(vocab)
+    col = table[0].index("专业方向")
+    labels = {r[col].strip() for r in table[1:]}
+    if not labels or "" in labels or len(labels) != len(table) - 1:
+        raise ValueError("词表有空值、重复或无标签")
+    section = RULES.read_text(encoding="utf-8-sig").split("## 9. 主表固定字段\n")[1].split("\n## 10.")[0]
+    header = re.findall(r"^\| ([^|]+?) \|", section, re.M)[1:]
+    data = read_table(path)
+    if len(header) != 21 or not data or data[0] != header:
+        raise ValueError("表头与规则第 9 节不符")
+    if len(data) < 2 or any(len(r) != 21 for r in data):
+        raise ValueError("无数据或存在非 21 列记录")
+    rows = {i: [v.strip() for v in r] for i, r in enumerate(data[1:], 2)}
+    issues = defaultdict(list)
+    indices = defaultdict(lambda: defaultdict(list))
+    groups = {}
+    counts = Counter()
+    unsupported = {"仅岗位依据": [], "仅单位线索": []}
+    semantic = []
+    expected = set()
+    rank = {"高": 3, "中": 2, "低": 1}
+    for i, r in rows.items():
+        def flag(test, reason):
+            if test:
+                issues[reason].append(i)
+
+        name, title, _, school, faculty, dept, _, email, source, status, url, topic, subject, basis, level, research, pid = r[:17]
+        name_key = " ".join(name.casefold().split())
+        mail_key = email.casefold()
+        for kind, key in [("同名", (name_key,)), ("同邮箱", (mail_key,)), ("同主页", (url,)),
+                          ("同编号", (pid,)), ("同名同邮箱同职称", (name_key, mail_key, title.casefold()))]:
+            if all(key):
+                indices[kind][(school, *key)].append(i)
+        flag(not name or not school or not r[2] or not r[17], "缺少身份或名录信息")
+        flag(name.casefold() in {"about us", "contact us", "faculty", "staff", "academic staff",
+                                  "management team", "honorary doctorates"}, "疑似非个人标题")
+        flag(not title or title.casefold() in {"faculty", "academic staff", "research staff"}, "职称空白或泛称")
+        flag(re.search(r"\b(?:lounge|dining|office) chair\b", title, re.I), "疑似物品名称混入职称")
+        flag(re.search(r"[\w.%+-]+@[\w.-]+\.\w+", faculty + " " + dept), "单位栏出现邮箱")
+        flag(faculty and faculty == dept, "学院与下级单位同值")
+        flag(email and (not source or "官方明确公开" not in status), "邮箱缺来源或状态不符")
+        flag(not email and status.startswith("官方明确公开"), "邮箱空白但标为公开")
+        tags = subject.split("；") if subject else []
+        semantic.extend((i, tag, why) for tag, why in subject_review(tags, basis))
+        for tag, kind in unsupported_basis(r):
+            unsupported[kind].append((i, tag))
+        counts["非空方向行"] += bool(tags)
+        counts["非空邮箱行"] += bool(email)
+        counts["标签项"] += len(tags)
+        counts["总体高置信行"] += level == "高"
+        flag(len(tags) > 3 or len(tags) != len(set(tags)) or not set(tags) <= labels, "标签数量、重复或词表异常")
+        flag(tags and not topic, "有标签无概述")
+        flag(tags and (not basis or not research), "有标签缺依据或研究来源")
+        flag(not tags and (basis or level != "待核查"), "空标签与依据或等级不一致")
+        levels = []
+        for tag in tags:
+            hits = re.findall(r"(?:^|[\s；])" + re.escape(tag) + r"｜(高|中|低)｜", basis)
+            if len(hits) == 1:
+                levels.append(hits[0])
+                expected.add((i, tag, hits[0]))
+        flag(len(levels) != len(tags) or (levels and min(levels, key=rank.get) != level),
+             "逐标签等级或总体等级异常")
+    for kind, index in indices.items():
+        duplicates = [g for g in index.values() if len(g) > 1]
+        if not duplicates:
+            continue
+        groups[kind] = {"组数": len(duplicates), "行数": sum(map(len, duplicates)),
+                        "不同编号组": sum(len({rows[i][16] for i in g if rows[i][16]}) > 1 for g in duplicates),
+                        "方向不一致组": sum(len({rows[i][12] for i in g}) > 1 for g in duplicates),
+                        "行号": duplicates if details else [g[:5] for g in duplicates[:2]]}
+    checks = snapshot_checks(folder, rows, details)
+    reviews = read_snapshot(folder, "label_reviews.json")
+    csv_sha = digest(path)
+    if reviews is None:
+        checks["逐标签复核"] = "未检查，未提供标准复核索引，须查等价原记录"
+    else:
+        actual = Counter()
+        invalid = []
+        for j, item in enumerate(reviews, 1):
+            key = (item.get("row"), item.get("label"), item.get("level"))
+            fields = ("person", "decision", "review", "evidence", "locator")
+            if (type(key[0]) is not int or not all(isinstance(x, str) for x in key[1:])
+                    or item.get("csv_sha256") != csv_sha or item.get("result") != "通过"
+                    or any(not isinstance(item.get(k), str) or not item[k].strip() for k in fields)
+                    or item["decision"].strip() == item["review"].strip() or key not in expected):
+                invalid.append(j)
+            else:
+                actual[key] += 1
+        missing = sorted(k for k in expected if actual[k] != 1)
+        checks["逐标签复核"] = {"唯一匹配项": sum(n == 1 for n in actual.values()),
+                              "未匹配或重复项": counts["标签项"] - sum(n == 1 for n in actual.values()),
+                              "缺口样例": missing if details else missing[:3],
+                              "无效索引条数": len(invalid), "无效索引序号": invalid if details else invalid[:3]}
+    return {"主表": path.name, "sha256": csv_sha, "规则sha256": digest(RULES),
+            "学科语境待复核": {"行数": len({i for i, _, _ in semantic}),
+                             "标签项数": len({(i, t) for i, t, _ in semantic}),
+                             "行号标签及原因": semantic if details else semantic[:5]},
+            **{kind: {"行数": len({i for i, _ in pairs}), "标签数": len(pairs),
+                      "行号及标签": pairs if details else pairs[:3]} for kind, pairs in unsupported.items()},
+            "词表sha256": digest(vocab), "词表标签数": len(labels),
+            "数据行": len(rows), **counts, "非空占比": round(counts["非空方向行"] / len(rows), 6),
+            "异常线索": {k: {"数量": len(v), "行号": v if details else v[:3]} for k, v in issues.items()},
+            "重复线索": groups, "快照检查": checks,
+            "边界": "仅核对记录和索引。未判定真实身份、证据语义、有效填充率或全校覆盖率。"}
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("csv", type=Path)
+    parser.add_argument("--vocab", type=Path, default=VOCAB)
+    parser.add_argument("--snapshot", type=Path)
+    parser.add_argument("--details", action="store_true")
+    parser.add_argument("--gate", action="store_true", help="仅岗位或单位线索写入标签时返回非零状态")
+    args = parser.parse_args()
+    if args.snapshot and not args.snapshot.is_dir():
+        parser.error("快照目录不存在")
+    result = audit(args.csv, args.vocab, args.snapshot, args.details)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    if args.gate and any(result[k]["标签数"] for k in ("仅岗位依据", "仅单位线索")):
+        sys.exit(3)
