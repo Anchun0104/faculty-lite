@@ -33,6 +33,22 @@ def summarize(log):
     return result
 
 
+def collection(log, people):
+    if type(people) is not int or people<=0:
+        raise ValueError('采集人数须为同范围正整数')
+    asked = Counter(row['url'] for row in log if row.get('requested') is True)
+    cached = sum(row.get('cached') is True for row in log)
+    parsed = sum(row.get('reused') is True for row in log)
+    parsed_attempts = sum('parser' in row for row in log)
+    requests = sum(asked.values())
+    return dict(people=people,entries=len(log),requests=requests,
+                requests_per_100=requests*100/people,repeated_requests=requests-len(asked),
+                distinct_requested=len(asked),raw_cache_hits=cached,
+                raw_cache_rate=cached/len(log) if log else None,
+                parse_cache_hits=parsed,parse_attempts=parsed_attempts,
+                parse_cache_rate=parsed/parsed_attempts if parsed_attempts else None)
+
+
 def evaluate(predictions, reference, labels):
     """One frozen stratum. Reference includes evidence verdicts for this run."""
     if not predictions or predictions.keys()!=reference.keys():
@@ -83,13 +99,17 @@ def evaluate(predictions, reference, labels):
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('log',type=Path)
-    parser.add_argument('--reference',type=Path)
+    options=parser.add_mutually_exclusive_group()
+    options.add_argument('--reference',type=Path)
+    options.add_argument('--collection-people',type=int)
     args=parser.parse_args()
-    data=json.loads(args.log.read_text(encoding='utf-8-sig'))
-    if args.reference:
+    raw=args.log.read_text(encoding='utf-8-sig')
+    if args.collection_people is not None:
+        report=collection([json.loads(line) for line in raw.splitlines() if line.strip()],args.collection_people)
+    elif args.reference:
         from work.scholar_audit import read_table,VOCAB
         reference=json.loads(args.reference.read_text(encoding='utf-8-sig'))
-        report=evaluate(data,reference,{r[0] for r in read_table(VOCAB)[1:]})
+        report=evaluate(json.loads(raw),reference,{r[0] for r in read_table(VOCAB)[1:]})
     else:
-        report=summarize(data)
+        report=summarize(json.loads(raw))
     print(json.dumps(report,ensure_ascii=False))

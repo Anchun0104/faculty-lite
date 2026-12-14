@@ -1,8 +1,15 @@
 import unittest
-from measure import evaluate, summarize
+from measure import collection, evaluate, summarize
 
 
 class Usage(unittest.TestCase):
+    def test_collection_accounts_for_failed_requests_and_replay_separately(self):
+        rows=[dict(url='a',requested=True),dict(url='a',requested=True,parser='x'),
+              dict(url='a',cached=True,reused=True,parser='x'),dict(url='b',requested=False)]
+        metrics=collection(rows,2)
+        self.assertEqual((metrics['requests_per_100'],metrics['repeated_requests']),(100,1))
+        self.assertEqual((metrics['raw_cache_rate'],metrics['parse_cache_rate']),(.25,.5))
+
     def test_reference(self):
         p={'a':dict(token='x',labels=['乙','甲','丙'],risks=['甲','乙']),
            'b':dict(token='y',labels=[],risks=[])}

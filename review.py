@@ -34,18 +34,20 @@ def packets(folder, roster, vocab=VOCAB):
         if item.get('file'):
             index[item['file']] = item
 
-    @lru_cache(maxsize=32)
+    @lru_cache(maxsize=None)
     def page(file):
         require(file in index, '未登记快照')
         meta = index[file]
         require(re.fullmatch(r'[0-9a-f]{64}\.json',file) and digest(folder/file)+'.json'==file,'解析快照异常')
         saved=load(folder/file)
-        require(all(saved[k]==meta[k] for k in ('url','final_url','sha256','template','encoding')), '索引与快照不符')
+        require(all(saved.get(k)==meta.get(k) for k in ('url','final_url','sha256','template','encoding',
+                                                        'detail','source_format','body_selector')), '索引与快照不符')
         path = (folder/meta['input']).resolve()
         require(path.is_relative_to(folder.resolve()), '快照路径越界')
         raw = path.read_bytes()
         require(sha(raw)==meta['sha256'], '原页哈希异常')
-        data = extract(raw.decode(meta['encoding']), meta['final_url'], re.compile(''), meta['template'])
+        data = extract(raw.decode(meta['encoding']),meta['final_url'],re.compile(''),meta['template'],
+                       meta.get('detail',False),meta.get('source_format','html'),meta.get('body_selector'))
         require(data['people']==saved['people'],'解析版本不符，请重跑缓存')
         return meta, data['people']
 
@@ -82,6 +84,7 @@ def packets(folder, roster, vocab=VOCAB):
                     isinstance(s,str) and s.strip() and s in block['text'] for s in spans),
                     '所选证据段无法定位')
                 evidence[-1]['passages']=spans
+                evidence[-1]['manual_passages']=True
         if len(evidence)>1:
             require(all(e['match'].strip() for e in evidence), '多档案未核实')
         require(evidence and person['type'].strip() and person['unit'].strip(), '缺身份信息')
@@ -101,17 +104,30 @@ def packets(folder, roster, vocab=VOCAB):
 
 
 def sentence_context(text, quote):
-    # Check every possible location when an excerpt is repeated.
+    boundaries = [0]
+    for boundary in re.finditer(r'(?<=[.!?])\s+(?=[A-Z0-9])|(?<=[。！？])\s*',text):
+        end = boundary.start()
+        if re.search(r'(?:\b(?:Dr|Prof|Mr|Ms|Mrs|St|Jr|Sr|vs|etc|al|Fig|No)|\b[A-Z]|\b(?:[A-Z][a-z]?\.)+[A-Z][a-z]?)\.$',
+                     text[max(0,end-24):end]):
+            continue
+        boundaries.append(boundary.end())
+    boundaries.append(len(text))
     for match in re.finditer(re.escape(quote),text):
-        left = re.split(r'(?<=[.!?。！？])\s+',text[:match.start()])[-1]
-        right = re.split(r'(?<=[.!?。！？])\s+',text[match.end()-1:],1)[0][1:]
-        yield left + quote + right
+        left = max(p for p in boundaries if p<=match.start())
+        right = min(p for p in boundaries if p>=match.end())
+        yield text[left:right].strip()
 
 
 def compact(packet):
     texts, sources = [], []
     for i,e in enumerate(packet['evidence']):
-        spans = (s for quote in e['passages'] for s in sentence_context(e['text'],quote)) if 'passages' in e else [e['text']]
+        spans = e.get('passages',[])
+        if e.get('manual_passages'):
+            spans = [s for quote in spans for s in sentence_context(e['text'],quote)]
+        else:
+            spans = spans[:3]
+        if not spans:
+            spans = [e['text']]
         indices=[]
         for span in dict.fromkeys(spans):
             if span not in texts:
