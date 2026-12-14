@@ -6,7 +6,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from collect import extract, sha
-from work.scholar_audit import RULES, VOCAB, digest, subject_review
+from work.scholar_audit import RULES, VOCAB, digest, context_review
 
 
 def require(ok, message):
@@ -102,12 +102,18 @@ def classify(packet, first, second, labels):
         require(len(set(tags))==len(tags)<=3 and set(tags)<=labels, '标签异常')
     require(first['author'].strip().casefold()!=second['author'].strip().casefold(), '不能自审')
     other = {v['label']:v for v in second['items']}
+    primary = [r['items'][0]['label'] if r['items'] else None for r in (first,second)]
+    if primary[0]!=primary[1]:
+        pending.append('主方向分歧，须裁决排序')
+    contributions = [set(),set()]
     for item in first['items']:
         label = item['label']
         peer = other.pop(label,None)
         try:
             require(peer and peer['level']==item['level'] and item['level'] in ('高','中','低'), '两次判断不一致')
-            for check in (item,peer):
+            claims = []
+            risks = set()
+            for i,(record,check) in enumerate(((first,item),(second,peer))):
                 require(check['result']=='通过' and check['kind'] in ('本人研究陈述','个人研究字段','本人项目','连续成果'),
                         '证据资格待核')
                 require(all(check[k].strip() for k in ('role','topic','reason','quote','limit','time')), '缺复核信息')
@@ -115,6 +121,16 @@ def classify(packet, first, second, labels):
                 require(type(n) is int and 0<=n<len(packet['evidence']), '来源越界')
                 e = packet['evidence'][n]
                 require(check['quote'] in e['text'], '本人块内无原文')
+                require(check.get('focus')=='本人研究', '工具、背景或本人贡献待核')
+                require(isinstance(check.get('object'),str) and check['object'].strip(), '缺研究对象')
+                require(isinstance(check.get('contribution'),str), '缺研究贡献')
+                claim = ' '.join(check['contribution'].casefold().split())
+                require(claim and claim not in contributions[i], '缺独立研究贡献或与前项重复')
+                claims.append(claim)
+                risks.update(context_review([v['label'] for v in record['items']],label,check['quote']))
+                if record['items'][0] is not check and any(v['label']!=label and v.get('source')==n and v.get('quote')==check['quote']
+                       for v in record['items']):
+                    risks.add('共用摘录，须区分每项贡献')
                 if check['kind']=='连续成果':
                     works=check['works']
                     require(len({w['id'] for w in works})>=2 and len({w['title'] for w in works})>=2,'未核实独立成果')
@@ -128,14 +144,16 @@ def classify(packet, first, second, labels):
                 if check['level']=='低':
                     require(check['limit'] not in ('无','无局限','无明显局限'), '缺推断限制')
             require(item['source']==peer['source'], '证据来源不同，须裁决')
-            basis = '｜'.join([label,item['level'],item['kind'],item['quote'],'','',''])
-            risks = [(tag,why) for tag,why in subject_review([v['label'] for v in first['items']],basis) if tag==label]
             if risks:
-                require(all(v.get('context','').strip() for v in (item,peer)), '需语境复核')
+                require(all(isinstance(v.get('context'),str) and v['context'].strip() for v in (item,peer)), '需语境复核：'+'、'.join(sorted(risks)))
+            for seen,claim in zip(contributions,claims):
+                seen.add(claim)
             accepted.append(item)
-        except (KeyError,ValueError) as exc:
+        except (KeyError,ValueError,TypeError,AttributeError) as exc:
             pending.append(label+' '+str(exc))
     pending.extend(label+' 仅复核提出' for label in other)
+    if accepted and accepted[0]['label'] not in set(primary):
+        pending.append('原主方向未通过，保留有据项并复核排序')
     return accepted,pending
 
 

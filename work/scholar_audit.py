@@ -55,38 +55,41 @@ def appointment_only(row):
     return (label for label, kind in unsupported_basis(row) if kind == "仅岗位依据")
 
 
+# Only prompts for review. Never assign or reject a subject from these expressions.
+CONTEXT = (
+    ((), r"\b(?:team (?:with|has) expertise|expertise of (?:our |the )?(?:team|collaborators?)|team members? speciali[sz]e)\b|团队专长", "团队专长须另核本人贡献"),
+    ((), r"\b(?:holds?|earned|received|obtained) (?:an? |h(?:is|er) )?(?:Ph\.?D|master|bachelor)|\b(?:Ph\.?D\.?|MSc|BSc) in\b|博士学位", "学位与当前研究分开"),
+    ((), r"\b(?:professor of|department of|faculty of|school of|teaches|courses? (?:in|on)|teaching courses)\b|任教于|讲授课程", "职称、院系和授课不能单独证明研究"),
+    (('艺术学',), r"\b(?:ceramics?|fib(?:er|re)s?|metals?|metallic)\b|陶瓷|纤维|金属", "区分材料性质与艺术创作"),
+    (('设计学',), r"\b(?:(?:study|experimental|trial|structur(?:e|al)|molecular|mechanical|block) designs?|design of experiments)\b|实验设计|试验设计", "区分研究方法、工程设计与设计学贡献"),
+    (('材料科学',), r"\b(?:design|marketing|promotional|teaching|educational) materials\b", "区分设计、宣传或教学资料与材料科学"),
+    (('机械工程',), r"\b(?:(?:game|brand(?:ing)?) mechanics|mechanics of (?:brand(?:ing)?|identity|language|writing|communication|storytelling|games?))\b|游戏机制|品牌机制", "区分运作机制与机械工程"),
+    (('机械工程',), r"\b(?:mechanical engineering (?:congress|conference|symposium)|(?:conference|symposium|congress) on mechanical engineering)\b|机械工程会议", "会议名称不能证明本人研究主线"),
+    (('数学',), r"\b(?:math(?:ematics?)? (?:education|teacher|learning)|(?:teaching|learning)(?: of)? (?:calculus|mathematics)|academic writing)\b|数学教育|数学教学", "另核数学理论或方法贡献"),
+    (('人工智能','机器学习'), r"\b(?:using|uses?|used|via|with|apply(?:ing)?|applies|employ(?:s|ing)?) (?:\w+ ){0,3}(?:machine learning|deep learning|AI)\b|\bmachine learning[- ]based\b|(?:利用|使用|运用)(?:机器学习|人工智能)", "区分工具使用与算法本身的贡献"),
+)
+
+
+def context_review(tags, tag, quote):
+    if '机械工程' in tags and {'艺术学','设计学'}.intersection(tags) and tag in ('艺术学','设计学','机械工程'):
+        yield "跨学科组合，逐项核对本人贡献"
+    if tag in ('人工智能','机器学习') and {'人工智能','机器学习'}.issubset(tags):
+        yield "核对算法与上位方向是否重复"
+    for scope,pattern,why in CONTEXT:
+        if (not scope or tag in scope) and re.search(pattern,quote,re.I):
+            yield why
+
+
 def subject_review(tags, basis):
-    """返回须回查的语境，不按组合频率或单词增删标签。"""
-    if "机械工程" in tags and ("艺术学" in tags or "设计学" in tags):
-        for tag in ("艺术学", "设计学", "机械工程"):
-            if tag in tags:
-                yield tag, "跨学科组合，逐项核对本人贡献"
-    for match in re.finditer(r"(?:^|[\s；])([^｜\n；\s]{1,50})｜[高中低]｜[^｜\n]+｜([^｜\n]+)｜", basis):
-        tag, quote = match.groups()
-        if tag not in tags:
-            continue
-        if re.search(r"\bteam (?:with|has) expertise\b", quote, re.I):
-            yield tag, "团队专长须另核本人贡献"
-        if re.search(r"\b(?:holds?|earned|received|obtained) (?:an? |h(?:is|er) )?(?:Ph\.?D|master|bachelor)",quote,re.I):
-            yield tag, "学位与当前研究分开"
-        if tag=="数学" and re.search(r"\b(?:mathematics? education|mathematics? teacher|learning of calculus|academic writing)\b",quote,re.I):
-            yield tag, "另核数学理论或方法贡献"
-    # 只读该标签的原文栏，避免把其他标签的证据或解释文字当成触发词。
-    for match in re.finditer(r"(?:^|[\s；])(艺术学|设计学|机械工程|材料科学)｜[高中低]｜[^｜\n]+｜([^｜\n]+)｜", basis):
-        tag, quote = match.groups()
-        if tag not in tags:
-            continue
-        if tag == "艺术学" and re.search(r"\b(?:ceramics?|fib(?:er|re)s?|metals?)\b", quote, re.I):
-            yield tag, "区分材料性质与艺术创作"
-        if tag == "设计学" and re.search(r"\b(?:study|experimental|trial|structur(?:e|al)|molecular|mechanical) design\b", quote, re.I):
-            yield tag, "区分研究方法、工程设计与设计学贡献"
-        if tag == "材料科学" and re.search(r"\b(?:design|marketing|promotional|teaching|educational) materials\b", quote, re.I):
-            yield tag, "区分设计、宣传或教学资料与材料科学"
-        if tag == "机械工程":
-            if re.search(r"\b(?:game mechanics|mechanics of (?:identity|language|writing|communication|storytelling))\b", quote, re.I):
-                yield tag, "区分运作机制与机械工程"
-            if re.search(r"\bmechanical engineering (?:congress|conference|symposium)\b", quote, re.I):
-                yield tag, "会议名称不能证明本人研究主线"
+    """历史七段依据只读当前标签摘录。短格式只查组合，原文由 review.py 核验。"""
+    quotes = defaultdict(list)
+    for match in re.finditer(r"(?:^|[\s；])([^｜\n；\s]+)｜[高中低]｜[^｜\n]+｜([^｜\n]+)｜",basis):
+        tag,quote = match.groups()
+        quotes[tag].append(quote)
+    for tag in tags:
+        for quote in quotes[tag] or ['']:
+            for why in context_review(tags,tag,quote):
+                yield tag,why
 
 
 def source_files(profiles):

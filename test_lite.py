@@ -32,11 +32,11 @@ def fixture(folder):
             email='' if i else 'a@example.org',email_status='尚未核查',channels=url,next='补查',
             gaps={'邮箱':'尚未核查','学科方向':'未决'}))
     batch=packets(folder,roster)
-    item=dict(label='教育学',level='高',kind='本人研究陈述',source=0,role='本人',time='未注明',
+    item=dict(focus='本人研究',object='课堂反馈',contribution='分析反馈效果',label='教育学',level='高',kind='本人研究陈述',source=0,role='本人',time='未注明',
               topic='研究课堂反馈',reason='课堂反馈属于教育研究',quote='I study classroom feedback',
               limit='未注明时间',result='通过')
     first={k:dict(token=p['token'],author='fixture A',items=[]) for k,p in batch.items()}
-    first['0']['items']=[item,dict(item,label='数学',topic='研究数论',reason='数论',quote='number theory')]
+    first['0']['items']=[item,dict(item,object='数论',contribution='研究数论',label='数学',topic='研究数论',reason='数论',quote='number theory')]
     second={k:dict(v,author='fixture B') for k,v in first.items()}
     second['0']['items']=[item]
     for file,obj in [('roster',roster),('decision',first),('review',second)]:

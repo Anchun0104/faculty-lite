@@ -13,7 +13,7 @@ Python 3.10+，仅 XLSX 生成及回读需要 openpyxl 3.1。以工具根为当�
 
 1. 核验学校和单位名录，记录范围、分页、缺口、人员块与排除依据。检查首中末段、空页和易混页。先读静态页，导航链接必要时回查原 HTML。批量 URL 每行一个，保留身份参数。
 2. 运行下列命令的适用项。默认识别表格、card-body、media-body。自定义模板三个参数依次是人员容器、姓名、岗位，支持标签、.类名、标签.类名。详情页也须选择只含本人的块。没有可靠边界时先人工分离，不能直接写标签。人员块索引从 0 起。--detail 仅标记有正文，不能证明归属。
-   
+
 ~~~text
 python collect.py URL --out SNAP
 python collect.py URL --out SNAP --offline --template .person h2 .role
@@ -23,9 +23,13 @@ python collect.py URL --html rendered.html --out SNAP
 
 3. 检查 index.jsonl 的当前结果和尝试历史，按 URL 去重，失败、访问受限、重复分页、边界待核及空模板需查明并记入断点。1 表示有未闭合结果。相同目录续跑校验原始和解析缓存，参数改变重解析。内容过期另开新快照。旧索引先在副本回放，旧外部文件用 --html 导入。重定向先核目标，401/403 停止同主机，429/503 保留等待时间，本批转查其他公开渠道。不要绕过限制。每地址每快照最多三次网络尝试。PDF、动态正文和公开数据由有权限的宿主按规则取证，未适配不得自动验收。
 4. 按名册核查在职、本人、姓名展示、稳定 ID、角色、邮箱和跨档案映射。禁止用姓名或邮箱自动合并。保存未决和排除名单。仅将确认纳入人员放进 SNAP/roster.json，冻结分母。看 test_lite.py 的 fixture 获取可执行字段示例。每个来源用索引中 file、人员 block、match 关联，第一项给出名录与当前岗位，后续用于补查。名单 key 是校内稳定键，id 只填已验证官方编号。同名异人须给 distinct，身份不同名写法、复杂角色及无法自动定位的证据先单独核实，保持未决。核对 source_url、原文、日期、角色。低置信和空白按 8.6 继续查不同渠道。
-5. 运行 python review.py SNAP 生成不含标签的 blind.json。两个独立判定环境各按身份键只取所需证据段和位置，分别提交 decision.json 和 review.json。复核者先看原始证据，不看初判。两者均为键到 {token,author,items} 的对象，token 原样复制版本指纹，author 为真实判定来源。每项 label、level、kind、source（来源序号）、role、time、topic、reason、quote、limit、result 必填。风险提示另记 context，项目及成果附 details，连续成果附 works 数组，每件含 id、title、year、role、type、source。按规则核实独立性及分页。无据用空数组。不得用测试数据、自检或不同署名模拟独立盲审。token 一致才可复用已验收结论。身份、证据、判定标准变化须重新生成，旧版本另存。不同名、来源不同、级别分歧先裁决。无法复核时停在候选阶段。
+5. 运行 python review.py SNAP 生成不含标签的 blind.json。两个独立判定环境各按身份键只取所需证据段和位置，分别提交 decision.json 和 review.json。复核者先看原始证据，不看初判。两者均为键到 {token,author,items} 的对象，token 原样复制版本指纹，author 为真实判定来源。每项 focus、object、contribution、label、level、kind、source（来源序号）、role、time、topic、reason、quote、limit、result 必填。风险提示另记 context，项目及成果附 details，连续成果附 works 数组，每件含 id、title、year、role、type、source。按规则核实独立性及分页。无据用空数组。不得用测试数据、自检或不同署名模拟独立盲审。token 一致才可复用已验收结论。身份、证据、判定标准变化须重新生成，旧版本另存。不同名、来源不同、级别分歧先裁决。无法复核时停在候选阶段。
+   两次判断各自先提炼本人研究对象 object、实际贡献 contribution，再对照完整词表按主次排序。focus 取本人研究、工具、背景或待核，只有本人研究可进入主表。先核当前主体和否定语境，区分学历、院系、教学、团队专长和会议名称。对空白或只找到工具的记录回查全文与其他来源，保留空白原因。独立复核还应查初判漏掉的方向。
+
+   每项分别引用保留主语、研究动作及用途的完整原句。第二、第三项分别说明独立贡献。共用摘录、跨学科组合或易混语境，两份 context 都要说明排除的其他解释和剩余依据。区分材料加工与艺术创作、实验方案与设计研究、品牌或游戏机制与机械工程、数学学习与数学理论、应用算法与算法创新。人工智能与机器学习共存时核实两项贡献。线索只触发复核，未命中也须判读。主方向分歧或首项撤下时保留通过项供阶段核查，未裁决排序不得正式发布。旧指纹失效须重新盲审，不得批量补写固定值。
+
 6. 执行下列检查。自定义词表对三条脚本均传 --vocab。修订导出加 --previous 上次阶段目录，并在 roster.changes 按人员键记 [原因,来源,日期]。比较文件读取本次变更，范围变化单列。用量有真实日志才运行 measure.py，JSON 含 calls 数组，每项 id、stage、input、output、seconds、source，包含全部调用才标 complete 为 true。可另附 independent_reference、accepted、wall_seconds。缓存与推理已计入总量时不重复计。
-   
+
 ~~~text
 python deliver.py SNAP STAGE
 python work/scholar_audit.py STAGE/实际主表.csv --snapshot STAGE --gate --details
