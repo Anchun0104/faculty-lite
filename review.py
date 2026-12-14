@@ -38,8 +38,10 @@ def packets(folder, roster, vocab=VOCAB):
     def page(file):
         require(file in index, '未登记快照')
         meta = index[file]
-        require(re.fullmatch(r'[0-9a-f]{64}\.json',file) and digest(folder/file)+'.json'==file,'解析快照异常')
-        saved=load(folder/file)
+        require(re.fullmatch(r'[0-9a-f]{64}\.json',file),'解析快照异常')
+        data=(folder/file).read_bytes()
+        require(sha(data)+'.json'==file,'解析快照异常')
+        saved=json.loads(data.decode('utf-8-sig'))
         require(all(saved.get(k)==meta.get(k) for k in ('url','final_url','sha256','template','encoding',
                                                         'detail','source_format','body_selector')), '索引与快照不符')
         path = (folder/meta['input']).resolve()

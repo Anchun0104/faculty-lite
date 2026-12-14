@@ -1,14 +1,17 @@
 import json
 import re
 import unittest
+from email.message import Message
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.error import HTTPError
 
-from collect import extract, run
+from collect import RequestHistory, extract, run
 from review import sentence_context
-from supplement import next_sources
+from supplement import fetch_rounds, next_sources, plan_from_roster
 
 
 class Extraction(unittest.TestCase):
@@ -59,6 +62,24 @@ class Extraction(unittest.TestCase):
                        'https://example.org/d',re.compile(''),detail=True)
         self.assertEqual(result['people'],[])
         self.assertTrue(result['restriction'])
+
+    def test_navigation_and_rich_text_beside_reviewed_cards(self):
+        html = '''<ul><li><a href="/apply">Apply</a></li><li><a href="/give">Give</a></li></ul>
+        <main><ol class="breadcrumbs"><li><a href="/faculty/index">Faculty</a></li>
+        <li><a href="/faculty/department">Department</a></li></ol>
+        <article class="person-card"><h3 class="person-name"><a href="/people/one">A. One</a></h3>
+        <p class="position">Professor</p></article>
+        <div><h3>Faculty Emeriti</h3><strong><a href="/people/two">B. Two</a><br></strong>
+        Senior Lecturer Emeritus<br><p><a href="mailto:c@example.org"><strong>C. Three</strong></a></p>
+        <h3>Admissions</h3><p><a href="mailto:info@example.org"><strong>Ask us</strong></a></p></div></main>'''
+        for template in (None,['article.person-card','.person-name','.position']):
+            with self.subTest(template=template):
+                a,b,c=extract(html,'https://example.org/d',re.compile(''),template)['people']
+                self.assertEqual([p['name'] for p in (a,b,c)],['A. One','B. Two','C. Three'])
+                self.assertEqual(b['title'],'Senior Lecturer Emeritus')
+                self.assertEqual(c['url'],'')
+                self.assertEqual(c['mailto'],['c@example.org'])
+                self.assertEqual([p['state'] for p in (b,c)],['边界待核']*2)
 
     def test_table_headers_and_unwrapped_profile_sections(self):
         html = '''<table><tr><th>Office</th><th>Name</th><th>Role</th><th>Position</th></tr>
@@ -126,6 +147,87 @@ class Extraction(unittest.TestCase):
         self.assertEqual(status['stable-id']['status'],'候选证据充分')
         self.assertEqual(ready,{})
         person['reason']='冲突'
+        person['sources'][1]['assessment']=dict(result='不可用',reason='受限',by='测试',resolved_conflict=True)
+        status,ready=next_sources({'stable-id':person},index)
+        self.assertEqual(status['stable-id']['unresolved'],['存在冲突'])
+        self.assertEqual(ready,{})
+        del person['sources'][1]['assessment']
         status,ready=next_sources({'stable-id':person},index)
         self.assertEqual(status['stable-id']['status'],'尚未完成')
         self.assertEqual(list(ready),[b])
+
+    def test_supplement_moves_past_terminal_access_states(self):
+        a,b='https://example.org/a','https://example.net/b'
+        plan={'stable-id':{'reason':'空白','sources':[
+            dict(tier=2,url=a,channel='档案',match='已核对本人'),
+            dict(tier=3,url=b,channel='院系',match='已核对本人')]}}
+        for meta in (dict(status=403,state='访问受限'),
+                     dict(state='未请求',reason='已达三次请求上限'),
+                     dict(status=404,state='请求失败'),
+                     dict(state='未请求',reason='已有404，明确指定后可重试'),
+                     dict(status=301,state='重定向待核',redirect='https://example.org/c')):
+            with self.subTest(meta=meta):
+                rows, ready=next_sources(plan,{a:meta})
+                self.assertEqual(list(ready),[b])
+                self.assertEqual(rows['stable-id']['status'],'尚未完成')
+                self.assertEqual(rows['stable-id']['sources'][0]['http_status'],meta.get('status'))
+
+    def test_fetch_round_switches_host_and_never_reschedules_blocked_url(self):
+        blocked='https://example.org/a'
+        fallback='https://example.net/b'
+        plan={'id':dict(reason='身份待核',sources=[
+            dict(tier=2,url=blocked,channel='门户',match='待核线索'),
+            dict(tier=3,url='https://example.org/c',channel='同站',match='待核线索'),
+            dict(tier=4,url=fallback,channel='科研',match='待核线索')])}
+        headers=Message()
+        headers['Content-Type']='text/html; charset=utf-8'
+        response=BytesIO(b'<main><h1>A. One</h1><h2>Research</h2><p>I study algebra.</p></main>')
+        response.status,response.url,response.headers=200,fallback,headers
+        with TemporaryDirectory() as tmp, patch('collect.build_opener') as opener, patch('collect.print'), patch('collect.time.sleep'):
+            opener.return_value.open.side_effect=[HTTPError(blocked,403,'forbidden',headers,None),response]
+            history=RequestHistory()
+            rows,pending=fetch_rounds(Path(tmp),plan,history,1)
+            fetch_rounds(Path(tmp),plan,RequestHistory(Path(tmp)/'index.jsonl'),1)
+            self.assertEqual([call.args[0].full_url for call in opener.return_value.open.call_args_list],[blocked,fallback])
+            self.assertEqual([s['progress'] for s in rows['id']['sources']],
+                             ['访问受限','访问受限','已获得正文待判定'])
+            self.assertEqual(rows['id']['unresolved'],['身份待核'])
+            self.assertEqual(pending,{})
+
+    def test_waiting_retry_and_closed_channels_are_distinct(self):
+        a,b,c='https://example.org/a','https://example.net/b','https://example.com/c'
+        sources=[dict(tier=i,url=url,channel=url,match='已核对本人') for i,url in enumerate((a,b,c),2)]
+        plan={'id':dict(reason='空白',sources=sources)}
+        history=RequestHistory()
+        history.add(dict(url=a,status=429,state='请求失败',until=100,requested=True))
+        with patch('collect.time.time',return_value=50):
+            self.assertEqual(history.access(a),'暂时等待')
+            self.assertEqual(list(next_sources(plan,history)[1]),[b])
+        with patch('collect.time.time',return_value=101):
+            self.assertEqual(history.access(a),'可重试失败')
+            self.assertEqual(list(next_sources(plan,history)[1]),[b])
+        self.assertEqual(list(next_sources(plan,history,(b,c))[1]),[a])
+        for s in sources:
+            history.add(dict(url=s['url'],state='已提取',people=1,file='old'))
+            s['assessment']=dict(result='不足',by='核查测试',reason='无合格证据',file='old',block=0)
+        self.assertEqual(next_sources(plan,history)[0]['id']['status'],'尚未完成')
+        plan['id']['scope_complete']=True
+        self.assertEqual(next_sources(plan,history)[0]['id']['status'],'适用渠道已查完')
+
+    def test_roster_discovers_link_without_approving_it(self):
+        with TemporaryDirectory() as tmp, patch('collect.print'):
+            folder=Path(tmp)
+            source=folder/'fixture.html'
+            source.write_text('<table><tr><td><a href="/people/a">A. One</a></td><td>Professor</td></tr></table>',
+                              encoding='utf8')
+            args=SimpleNamespace(out=folder,html=source,encoding='utf8',match=re.compile(''),
+                                 template=None,detail=False,offline=True)
+            url='https://example.org/directory'
+            run(args,[url])
+            history=RequestHistory(folder/'index.jsonl')
+            roster={'people':[dict(key='id',name='A. One',gaps={'学科方向':'待复核'},
+                                   sources=[dict(file=history.entries[url]['file'],block=0,match='名册核对')])]}
+            plan,links=plan_from_roster(folder,roster,history)
+            self.assertEqual(links,{'id':['https://example.org/people/a']})
+            self.assertEqual(plan['id']['reason'],'待复核')
+            self.assertEqual(next_sources(plan,history)[1],{})

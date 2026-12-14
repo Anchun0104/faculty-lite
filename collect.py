@@ -83,6 +83,9 @@ BLOCK_TAGS = HEADINGS | set('address article aside blockquote br dd div dl dt fi
 REGION = re.compile(r'\b(?:research|biograph(?:y|ical)|bio|interests?|expertise|projects?|publications?|scholarship)\b', re.I)
 UNRELATED = re.compile(r'^(?:courses?|teaching|team|colleagues?|related|recommended|contact|news)(?:\s|:|$)', re.I)
 NONRESEARCH = re.compile(r'^(?:(?:academic|administrative|professional) appointments?|professional education|boards|program affiliations|links|advisees)(?:\s|,|:|$)', re.I)
+PERSON_FIELD = re.compile(r'(?:person|profile|biograph|directory|faculty|staff|name)',re.I)
+PEOPLE_HEADING = re.compile(r'\b(?:faculty|staff|emerit\w*|academic personnel)\b',re.I)
+JOB_TEXT = re.compile(r'\b(?:professor|lecturer|instructor|director|coordinator|researcher|research fellow|emerit\w*|chair|dean)\b',re.I)
 
 
 def content(node, evidence=False):
@@ -120,6 +123,7 @@ def ignored(node):
     return (node.tag in ('script','style','noscript','template','nav','footer','aside','head')
             or 'hidden' in node.attrib or node.get('aria-hidden') == 'true'
             or node.get('role') in ('navigation','complementary','contentinfo','banner')
+            or re.search(r'\bbreadcrumbs?\b',' '.join(node.get(k,'') for k in ('class','id','aria-label')),re.I)
             or any(re.fullmatch(r'(?:related|recommend(?:ed|ations)?|team|colleagues|courses)(?:[-_](?:people|content|list|members|section|profiles))*', c, re.I)
                    for c in node.get('class','').split()))
 
@@ -190,6 +194,87 @@ def next_links(root, base):
             yield url
 
 
+def profile_anchor(a):
+    try:
+        href = urlsplit(a.get('href',''))
+    except ValueError:
+        return False
+    return bool(re.search(r'/(?:people|person|profiles?|faculty|staff|biograph(?:y|ies))/[^/]+/?$',href.path,re.I)
+                or re.search(r'(?:^|&)(?:id|person|faculty|uid)=[^&]+',href.query,re.I))
+
+
+def directory_candidates(root, candidates, explicit):
+    inferred, suggestions, rich_titles = set(), [], {}
+    covered = {n for node,_,_ in candidates for n in node.iter()}
+    mains = [n for n in root.iter() if n.tag=='main' or n.get('role')=='main']
+    scope = {n for main in mains for n in main.iter()} if mains else set(root.iter())
+
+    title_sel = '.job-title,.position,.person-title,.title'
+    if not explicit:
+        for n in root.iter('article'):
+            if n not in scope or n in covered:
+                continue
+            names = [h for h in n.iter() if h.tag in HEADINGS and
+                     re.search(r'(?:^|[-_])name(?:\s|$)',h.get('class',''),re.I)]
+            if len(names)==1 and PERSON_FIELD.search(n.get('class','')) and not covered.intersection(n.iter()):
+                h = names[0]
+                classes = [c for c in h.get('class','').split() if re.search(r'(?:^|[-_])name$',c,re.I)]
+                roles = {c for node in n.iter() if node.tag in ('p','em','span','div') for c in node.get('class','').split()
+                         if re.search(r'(?:^|[-_])(?:title|position|role)$',c,re.I)}
+                role = ','.join('.'+r for r in sorted(roles)) if roles else title_sel
+                name = '.'+classes[0]
+                candidates.append((n,name,role))
+                suggestion = ['article.'+n.get('class','').split()[0],name,role]
+                if suggestion not in suggestions:
+                    suggestions.append(suggestion)
+                inferred.add(n)
+                covered.update(n.iter())
+
+    for parent in root.iter():
+        if parent not in scope or parent in covered:
+            continue
+        groups = {}
+        people_section = False
+        for node in parent:
+            if node.tag in HEADINGS:
+                people_section = bool(PEOPLE_HEADING.search(content(node)))
+            if node in covered or node.tag in HEADINGS:
+                continue
+            if people_section and node.tag in ('strong','b','p'):
+                lead = node if node.tag in ('strong','b') else next(iter(node),None)
+                if lead is not None and lead.tag=='a' and lead.get('href','').casefold().startswith('mailto:'):
+                    lead = next(iter(lead),None)
+                anchors = list(node.iter('a'))
+                title = clean((lead.tail or '') if lead is not None else '')
+                if (lead is not None and lead.tag in ('strong','b') and len(anchors)==1
+                        and content(lead) and (JOB_TEXT.search(title) or profile_anchor(anchors[0])
+                                               or anchors[0].get('href','').casefold().startswith('mailto:'))):
+                    name_sel = lead.tag if lead is not node else 'a'
+                    rich_titles[node]=title if JOB_TEXT.search(title) else ''
+                    candidates.append((node,name_sel,title_sel))
+                    inferred.add(node)
+                    continue
+            if explicit or node.tag not in ('li','div','article','section') or covered.intersection(node.iter()):
+                continue
+            headings = [h for h in node.iter() if h.tag in HEADINGS]
+            anchors = [a for a in node if a.tag=='a']
+            if len(headings)==1 and (PERSON_FIELD.search(node.get('class',''))
+                                     or any(profile_anchor(a) for a in headings[0].iter('a'))
+                                     or any(JOB_TEXT.search(content(c)) for c in node if c.tag in ('p','em'))):
+                groups.setdefault((node.tag,node.get('class',''),headings[0].tag),[]).append(node)
+            elif node.tag=='li' and len(anchors)==1 and profile_anchor(anchors[0]):
+                groups.setdefault(('li',node.get('class',''),'a'),[]).append(node)
+        for (tag,cls,name_sel), group in groups.items():
+            if len(group)>=2:
+                inferred.update(group)
+                candidates.extend((n,name_sel,title_sel) for n in group)
+                selector = tag+'.'+cls.split()[0] if cls.strip() else tag
+                suggestion = [selector,name_sel,title_sel]
+                if suggestion not in suggestions:
+                    suggestions.append(suggestion)
+    return inferred,suggestions,rich_titles
+
+
 def extract(body, base, pattern, template=None, detail=False, source_format='html', body_selector=None):
     page = Page()
     if source_format == 'html':
@@ -249,32 +334,18 @@ def extract(body, base, pattern, template=None, detail=False, source_format='htm
         candidates.append((node, name_sel, title_sel))
     inferred = set()
     suggestions = []
-    if not template and not candidates:
-        if detail:
+    rich_titles = {}
+    if detail:
+        if not template and not candidates:
             scopes = [n for n in page.root.iter() if n.tag == 'main' or n.get('role') == 'main']
             if not scopes:
                 scopes = list(page.root.iter('article'))
             if len(scopes) == 1 and len(list(scopes[0].iter('h1'))) == 1:
                 candidates.append((scopes[0], 'h1', '.job-title'))
-        else:
-            for parent in page.root.iter():
-                siblings = [n for n in parent if n.tag in ('li','div','article','section')]
-                groups = {}
-                for n in siblings:
-                    headings = [h for h in n.iter() if h.tag in HEADINGS]
-                    if len(headings)==1:
-                        groups.setdefault((n.tag,n.get('class',''),headings[0].tag),[]).append(n)
-                    elif n.tag == 'li' and sum(a.tag=='a' for a in n) == 1:
-                        groups.setdefault(('li',n.get('class',''),'a'),[]).append(n)
-                for (tag,cls,name_sel), group in groups.items():
-                    if len(group) >= 2:
-                        title_sel = '.job-title,.position,.person-title,.title'
-                        candidates.extend((n,name_sel,title_sel) for n in group)
-                        selector = tag+'.'+cls.split()[0] if cls.strip() else tag
-                        suggestion = [selector,name_sel,title_sel]
-                        if suggestion not in suggestions:
-                            suggestions.append(suggestion)
-            inferred.update(n for n, _, _ in candidates)
+    else:
+        inferred,suggestions,rich_titles = directory_candidates(page.root,candidates,bool(template))
+    position = {n:i for i,n in enumerate(page.root.iter())}
+    candidates.sort(key=lambda item:position[item[0]])
     scopes = {n for n, _, _ in candidates}
     for node, name_sel, title_sel in candidates:
         original = node
@@ -305,7 +376,7 @@ def extract(body, base, pattern, template=None, detail=False, source_format='htm
             names = cells[name_at:name_at+1]
             titles = [cells[i] for i in title_at if i<len(cells)]
         name = content(names[0]) if len(names)==1 else ''
-        title = ''
+        title = rich_titles.get(node,'')
         if titles:
             title = ' / '.join(dict.fromkeys(v for t in titles
                                 if (v := clean(t.text or '') if t.tag=='p' and t.find('small') is not None else content(t))))
@@ -321,6 +392,8 @@ def extract(body, base, pattern, template=None, detail=False, source_format='htm
             _, extracts = sections(scope, bool(body_selector))
             passages.extend(extracts or ([content(scope)] if body_selector and not len(scope) and content(scope) else []))
         value = content(node,True) if not body_selector else clean(' '.join(content(s,True) for s in scoped))
+        if node in rich_titles and node.tag in ('strong','b') and title:
+            value = clean(f'{value} {title}')
         passages = list(dict.fromkeys(p for p in passages if p in value))
         people.append(dict(block=len(people), name=name, title='' if ambiguous else title,
                            url=next(iter(urls)) if urls and not ambiguous else '',
@@ -372,35 +445,66 @@ def save(path, data):
         f.write(data)
 
 
-def run(args, urls):
+class RequestHistory:
+    def __init__(self, index=None):
+        self.entries, self.files, self.cache, self.pauses, self.seen = {}, {}, {}, {}, {}
+        self.attempts = Counter()
+        self.last = 0
+        if index is not None and index.is_file():
+            with index.open(encoding='utf-8-sig') as log:
+                for line in log:
+                    self.add(json.loads(line))
+
+    def add(self, entry):
+        url = entry['url']
+        if not link('',url):
+            return
+        host = urlsplit(url).hostname
+        if entry.get('requested'):
+            self.attempts[url] += 1
+            self.last = max(self.last,entry.get('request_finished',0))
+        if entry.get('state')!='未请求' or url not in self.entries:
+            self.entries[url]=entry
+        if entry.get('file'):
+            self.files[entry['file']]=entry
+        if entry.get('until') is not None:
+            self.pauses[host]=max(self.pauses.get(host,0),entry['until'])
+        if entry.get('status') in (401,403) or entry.get('restriction'):
+            self.pauses[host]=float('inf')
+        if entry.get('input') and entry.get('sha256'):
+            self.cache[url]=entry
+        if entry.get('page_signature') and entry.get('state')!='疑似重复分页':
+            self.seen.setdefault(entry['page_signature'],url)
+
+    def access(self, url, retry_404=False, offline=False):
+        meta = self.entries.get(url,{})
+        status = meta.get('status')
+        until = self.pauses.get(urlsplit(url).hostname,0)
+        if self.attempts[url]>=3 or meta.get('reason')=='已达三次请求上限':
+            return '已达三次请求上限'
+        if (until==float('inf') or meta.get('reason') in ('访问受限','等待或访问限制')
+                or meta.get('state')=='访问受限' and status is None and not until):
+            return '访问受限'
+        if meta.get('state')=='重定向待核' or status is not None and 300<=status<400:
+            return '重定向待核'
+        if until>time.time():
+            return '暂时等待'
+        if offline:
+            return '离线未命中'
+        if (status==404 or meta.get('reason','').startswith('已有404')) and not retry_404:
+            return '已有404，明确指定后可重试'
+        if meta.get('requested') or meta.get('state') in ('请求失败','响应异常','访问受限'):
+            return '可重试失败'
+        return '可以继续访问'
+
+
+def run(args, urls, history=None):
     urls = list(dict.fromkeys(url.split('#',1)[0] for url in urls))
     folder = args.out
     folder.mkdir(parents=True, exist_ok=True)
     index = folder/'index.jsonl'
-    cache, pauses, seen, latest = {}, {}, {}, {}
-    attempts = Counter()
-    previous_request = 0
-    if index.exists():
-        for line in index.read_text(encoding='utf-8-sig').splitlines():
-            entry = json.loads(line)
-            if not link('',entry['url']):
-                continue
-            if entry.get('requested') or entry['url'] not in latest:
-                latest[entry['url']] = entry
-            host = urlsplit(entry['url']).hostname
-            if entry.get('requested'):
-                attempts[entry['url']] += 1
-                previous_request = max(previous_request,entry.get('request_finished',0))
-            if 'until' in entry:
-                pauses[host] = max(pauses.get(host,0),entry['until'])
-            if entry.get('status') in (401,403):
-                pauses[host]=float('inf')
-            if entry.get('restriction'):
-                pauses[host]=float('inf')
-            if entry.get('input') and entry.get('sha256'):
-                cache[entry['url']] = entry
-            if entry.get('page_signature') and entry.get('state')!='疑似重复分页':
-                seen.setdefault(entry['page_signature'],entry['url'])
+    if history is None:
+        history = RequestHistory(index)
     counts = Counter()
     opener = build_opener(ReviewRedirect)
     last = 0
@@ -412,14 +516,14 @@ def run(args, urls):
         try:
             if not link('',url):
                 raise ValueError('invalid public URL')
-            host = urlsplit(url).hostname
-            old = cache.get(url,{})
+            old = history.cache.get(url,{})
             if args.html:
                 raw = args.html.read_bytes()
+                key = sha(raw)
                 date = getattr(args,'fetched_at',None)
                 meta.update(original=str(args.html),encoding=args.encoding,
                             fetched_at=date,source_format=source_format)
-                if (old.get('sha256')==sha(raw) and old.get('fetched_at')==date
+                if (old.get('sha256')==key and old.get('fetched_at')==date
                         and old.get('encoding')==args.encoding
                         and old.get('source_format','html')==source_format):
                     meta['cached']=True
@@ -431,24 +535,20 @@ def run(args, urls):
                 if not path.is_relative_to(folder.resolve()):
                     raise ValueError('external cache path')
                 raw = path.read_bytes()
-                if sha(raw)!=old['sha256']:
+                key = sha(raw)
+                if key!=old['sha256']:
                     raise ValueError('cache checksum mismatch')
                 override = getattr(args,'encoding_override',None)
                 meta.update(status=old['status'],final_url=old['final_url'],fetched_at=old['fetched_at'],
                             encoding=override if override is not None else old.get('encoding',args.encoding),cached=True,
                             source_format=old.get('source_format','html'))
-            elif attempts[url]>=3:
-                meta.update(state='未请求',reason='已达三次请求上限')
-                continue
-            elif pauses.get(host,0)>time.time() or args.offline:
-                meta.update(state='未请求',reason='等待或访问限制' if host in pauses else '离线未命中')
-                continue
-            elif latest.get(url,{}).get('status')==404 and not getattr(args,'retry_failed',False):
-                meta.update(state='未请求',reason='已有404，明确指定后可重试')
-                continue
             else:
+                access = history.access(url,getattr(args,'retry_failed',False),args.offline)
+                if access not in ('可以继续访问','可重试失败'):
+                    meta.update(state='未请求',reason=access)
+                    continue
                 delay = getattr(args,'delay',1)
-                time.sleep(max(0,last+delay-time.monotonic(),previous_request+delay-time.time()))
+                time.sleep(max(0,last+delay-time.monotonic(),history.last+delay-time.time()))
                 meta.update(requested=True,attempted_at=datetime.now(timezone.utc).isoformat())
                 try:
                     with opener.open(Request(url,headers={'User-Agent':'Faculty-Lite/2.0'}),timeout=25) as res:
@@ -464,7 +564,7 @@ def run(args, urls):
                 finally:
                     last=time.monotonic()
                     meta['request_finished']=time.time()
-            key = sha(raw)
+                key = sha(raw)
             meta.update(sha256=key,input=old['input'] if meta.get('cached')
                         else key+('.json.raw' if meta['source_format']=='json' else '.html'))
             if not meta.get('cached'):
@@ -495,7 +595,6 @@ def run(args, urls):
                 meta['reason']='未找到匹配的人员块，检查模板及动态正文'
             if result.get('restriction'):
                 meta.update(state='访问受限',reason='响应为登录或验证页',restriction=result['restriction'])
-                pauses[host]=float('inf')
             meta['pending']=sum(p['state']!='候选' for p in result['people'])
             if meta['pending']:
                 meta['state']='边界待核'
@@ -503,13 +602,14 @@ def run(args, urls):
             counts['待核块']+=meta['pending']
             if args.detail and result['people'] and not meta['pending'] and not any(p['passages'] for p in result['people']):
                 meta.update(state='待检查正文',reason='人员已定位，未提取到相关段落')
+                if body_selector and not any(p['text'] for p in result['people']):
+                    meta['state']='正文为空'
             if result['people'] and not args.detail:
                 ordered=[(p['name'],p['title'],p['url']) for p in result['people']]
                 signature=sha(json.dumps(ordered,ensure_ascii=False).encode())
                 meta['page_signature']=signature
-                if signature in seen and seen[signature]!=url:
-                    meta.update(state='疑似重复分页',previous=seen[signature])
-                seen.setdefault(signature,url)
+                if signature in history.seen and history.seen[signature]!=url:
+                    meta.update(state='疑似重复分页',previous=history.seen[signature])
             stable = {k:meta[k] for k in ('url','final_url','input','sha256','encoding','template','fetched_at',
                                          'status','detail','source_format','body_selector')}
             if meta.get('reused'):
@@ -520,15 +620,14 @@ def run(args, urls):
                 save(folder/meta['file'],data)
         except HTTPError as e:
             meta.update(status=e.code,error=str(e),state='请求失败',fetched_at=datetime.now(timezone.utc).isoformat())
+            if 300<=e.code<400:
+                meta['state']='重定向待核'
             if e.headers.get('Location'):
                 meta['redirect']=link(url,e.headers['Location'])
-                if 300<=e.code<400:
-                    meta['state']='重定向待核'
             if e.code in (401,403,429,503) or e.headers.get('Retry-After'):
-                pauses[host]=pause_until(e.headers.get('Retry-After',''),time.time())
-                meta.update(state='访问受限',until=pauses[host])
-                if e.code in (401,403,429,503):
-                    pauses[host]=float('inf')
+                meta['until']=pause_until(e.headers.get('Retry-After',''),time.time())
+                if e.code in (401,403):
+                    meta['state']='访问受限'
             e.close()
         except (OSError,ValueError,LookupError,HTTPException,KeyError,RecursionError) as exc:
             state = '解析失败' if 'input' in meta else '响应异常' if meta['status'] else (
@@ -541,6 +640,7 @@ def run(args, urls):
             counts['缓存']+=int(meta.get('cached',False))
             with index.open('a',encoding='utf8') as log:
                 log.write(json.dumps(meta,ensure_ascii=False)+'\n')
+            history.add(meta)
     print(json.dumps(counts,ensure_ascii=False))
     return int(counts['已提取']!=len(urls))
 
