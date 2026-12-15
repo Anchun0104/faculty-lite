@@ -140,26 +140,46 @@ def compact(packet):
                 texts=texts,sources=sources)
 
 
-def classify(packet, first, second, labels):
+ORDER_PENDING = '，须裁决排序'
+
+
+def order_conflict(left, right):
+    if left and right and left[0]!=right[0]:
+        return '主方向分歧'
+    if [t for t in left if t in right]!=[t for t in right if t in left]:
+        return '次方向分歧'
+    return ''
+
+
+def classify(packet, first, second, labels, ruling=None):
     accepted, pending = [], []
-    for record in (first,second):
+    sides = []
+    for side,record in zip(('初判','复核'),(first,second)):
         require(record['token']==packet['token'] and record['author'].strip(), '身份、证据或版本已变化')
-        tags = [v['label'] for v in record['items']]
-        require(len(set(tags))==len(tags)<=3 and set(tags)<=labels, '标签异常')
+        items = record['items']
+        require(isinstance(items,list) and len(items)<=3, '标签数量异常')
+        tags = [v.get('label') if isinstance(v,dict) else None for v in items]
+        valid = {}
+        for i,tag in enumerate(tags):
+            if not isinstance(tag,str) or tag not in labels or tags.count(tag)>1:
+                pending.append(f'{side}第{i+1}项标签无效或重复')
+            else:
+                valid[tag] = items[i]
+        sides.append(valid)
     require(first['author'].strip().casefold()!=second['author'].strip().casefold(), '不能自审')
-    other = {v['label']:v for v in second['items']}
-    primary = [r['items'][0]['label'] if r['items'] else None for r in (first,second)]
-    if primary[0]!=primary[1]:
-        pending.append('主方向分歧，须裁决排序')
+    proposed,other = sides
+    order_issue = order_conflict(list(proposed),list(other))
     contributions = [set(),set()]
-    for item in first['items']:
-        label = item['label']
-        peer = other.pop(label,None)
+    for label,item in proposed.items():
+        peer = other.get(label)
+        if peer is None:
+            pending.append(label+' 复核缺失')
+            continue
         try:
-            require(peer and peer['level']==item['level'] and item['level'] in ('高','中','低'), '两次判断不一致')
+            require(peer['level']==item['level'] and item['level'] in ('高','中','低'), '等级不一致或无效')
             claims = []
             risks = set()
-            for i,(record,check) in enumerate(((first,item),(second,peer))):
+            for i,check in enumerate((item,peer)):
                 require(check['result']=='通过' and check['kind'] in ('本人研究陈述','个人研究字段','本人项目','连续成果'),
                         '证据资格待核')
                 require(all(check[k].strip() for k in ('role','topic','reason','quote','limit','time')), '缺复核信息')
@@ -173,10 +193,12 @@ def classify(packet, first, second, labels):
                 claim = ' '.join(check['contribution'].casefold().split()).strip(' .。!！')
                 require(claim and claim not in contributions[i], '缺独立研究贡献或与前项重复')
                 claims.append(claim)
-                risks.update(context_review([v['label'] for v in record['items']],label,check['quote']))
-                if record['items'][0] is not check and any(v['label']!=label and v.get('source')==n and v.get('quote')==check['quote']
-                       for v in record['items']):
-                    risks.add('共用摘录，须区分每项贡献')
+                risks.update(context_review(sides[i],label,check['quote']))
+                if label!=next(iter(sides[i])) and any(
+                        t!=label and v.get('source')==n and isinstance(v.get('quote'),str)
+                        and v['quote'].strip() and (v['quote'] in check['quote'] or check['quote'] in v['quote'])
+                        for t,v in sides[i].items()):
+                    risks.add('摘录重叠，须区分每项贡献')
                 if check['kind']=='连续成果':
                     works=check['works']
                     require(len({w['id'] for w in works})>=2 and len({w['title'] for w in works})>=2,'未核实独立成果')
@@ -197,9 +219,21 @@ def classify(packet, first, second, labels):
             accepted.append(item)
         except (KeyError,ValueError,TypeError,AttributeError) as exc:
             pending.append(label+' '+str(exc))
-    pending.extend(label+' 仅复核提出' for label in other)
-    if accepted and accepted[0]['label'] not in set(primary):
-        pending.append('原主方向未通过，保留有据项并复核排序')
+    pending.extend(label+' 初判缺失' for label in other if label not in proposed)
+    if accepted and (first['items'][0] is not accepted[0] or
+                     second['items'][0] is not other[accepted[0]['label']]):
+        order_issue = order_issue or '原主方向未通过'
+    if ruling is not None:
+        by_label = {v['label']:v for v in accepted}
+        require(order_issue and accepted and ruling.get('token')==fingerprint([first,second])
+                and all(isinstance(ruling.get(k),str) and ruling[k].strip() for k in ('author','reason'))
+                and ruling['author'].strip().casefold() not in {s['author'].strip().casefold() for s in (first,second)}
+                and isinstance(ruling.get('labels'),list) and len(ruling['labels'])==len(by_label)
+                and all(t in ruling['labels'] for t in by_label),
+                '排序裁决无效或已过期')
+        accepted = [by_label[t] for t in ruling['labels']]
+    elif order_issue:
+        pending.insert(0,order_issue+(ORDER_PENDING if accepted else '，无共同通过项'))
     return accepted,pending
 
 

@@ -36,6 +36,29 @@ class Semantics(unittest.TestCase):
                 self.assertFalse(accepted)
                 self.assertIn('需语境复核',pending[0])
 
+    def test_secondary_order(self):
+        a,b,c = [dict(self.item(tag,q),context=q) for tag,q in
+                 [('艺术学','I sculpt'),('设计学','I study interaction'),('机械工程','I study gears')]]
+        kept,pending = self.check([a,b,c],[a,c,b])
+        self.assertCountEqual(kept,['艺术学','设计学','机械工程'])
+        self.assertIn('次方向分歧',' '.join(pending))
+        card=dict(packet=self.packet,decision=dict(token='sample',author='A',items=[a,b,c]),
+                  review=dict(token='sample',author='B',items=[a,c,b]),pending=[])
+        self.assertFalse(reuse({'k':self.packet},{'k':card},{'k':fingerprint(card)},self.labels))
+
+    def test_missing_and_invalid_are_local(self):
+        a=self.item('医学','I study therapy')
+        b=dict(self.item('生物医学工程','I develop implants'),context='独立的植入器械研究')
+        for bad in [dict(a,label='未知'),{},dict(a,label=[])]:
+            kept,pending=self.check([a,bad,b],[a,b])
+            self.assertEqual(kept,['医学','生物医学工程'])
+            self.assertTrue(pending)
+        self.assertIn('缺失',' '.join(self.check([a,b],[a])[1]))
+        kept,issues=self.check([a],[b])
+        self.assertFalse(kept)
+        self.assertIn('主方向分歧',issues[0])
+        self.assertIn('原主方向未通过',self.check([dict(a,focus='工具'),b],[a,b])[1][0])
+
     def test_real_intersection_allowed(self):
         items = [self.item('艺术学','I create ceramic sculptures'),
                  self.item('设计学','I develop interaction design methods'),
@@ -66,10 +89,26 @@ class Semantics(unittest.TestCase):
         self.assertEqual(self.check([a,b])[0],['教育学'])
 
     def test_ambiguous_and_nonresearch(self):
-        for focus in ('工具','背景','待核'):
+        for focus in ('工具','背景','待核','研究对象','应用场景','教育经历','教学'):
             self.assertFalse(self.check([dict(self.item('数学','mathematical modelling'),focus=focus)])[0])
         self.assertFalse(list(context_review(['数学'],'数学','I study partial differential equations')))
         self.assertFalse(list(context_review(['人工智能'],'人工智能','I develop machine learning algorithms')))
+
+    def test_independent_lines_and_nested_quotes(self):
+        for tag,quote,focus in [('医学','I provide outpatient care','临床服务'),
+                                ('计算机科学','I use simulations in ecology','工具'),
+                                ('金融学','I apply models to banking','应用场景'),
+                                ('管理学','I teach management','教学'),
+                                ('经济学','I received a degree in economics','教育经历')]:
+            self.assertFalse(self.check([dict(self.item(tag,quote),focus=focus)])[0])
+        a=self.item('经济学','I study market entry and derive new asset pricing models')
+        b=self.item('金融学','derive new asset pricing models')
+        c=self.item('管理学','I study organizational change')
+        self.assertEqual(self.check([a,b,c])[0],['经济学','管理学'])
+        b['context']='资产定价模型独立于市场进入研究'
+        self.assertEqual(self.check([a,b,c])[0],['经济学','金融学','管理学'])
+        self.assertEqual(self.check([a,b,c],[a,dict(b,contribution=a['contribution']),c])[0],
+                         ['经济学','管理学'])
 
     def test_group_and_reuse(self):
         a=self.item('人工智能','I develop autonomous agents')

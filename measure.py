@@ -63,7 +63,9 @@ def evaluate(predictions, reference, labels):
             raise ValueError('标签与提示须为列表')
         if not risks<=set(tags) or len(tags)!=len(set(tags)) or len(tags)>3 or not set(tags)<=labels:
             raise ValueError('候选或风险标签异常')
-        counts['tasks']+=bool(risks)
+        if any(type(p[k]) is not bool for k in ('order_pending','disagreement') if k in p):
+            raise ValueError('分歧标记须为布尔值')
+        counts['tasks']+=bool(risks or p.get('order_pending') or p.get('disagreement'))
         if r['status'] in ('无法判断','证据不足'):
             counts[r['status']]+=1
             continue
@@ -73,10 +75,16 @@ def evaluate(predictions, reference, labels):
                 or len(gold)>3 or not set(gold)<=labels or not valid<=set(gold)&set(tags)):
             raise ValueError('独立裁决记录异常')
         errors=set(tags)-valid
+        if len(tags)>1 and valid==set(tags)==set(gold):
+            counts['orderable']+=1
+            counts['reordered']+=tags!=gold
+        counts['blocked']+=len(errors&risks)
         counts.update(pred=len(tags),gold=len(gold),correct=len(valid),filled=bool(valid),
                       false=len(valid&risks),alerts=len(risks),miss=len(errors-risks),errors=len(errors))
         for i,t in enumerate(tags):
             counts[f'n{i+1}']+=1
+            counts[f'valid{i+1}']+=t in valid
+            counts[f'extra{i+1}']+=t not in gold
             counts[f'hit{i+1}']+=t in valid and gold[i:i+1]==[t]
         if len(gold)>1:
             counts['cross']+=1
@@ -87,6 +95,9 @@ def evaluate(predictions, reference, labels):
     result={'counts':dict(counts),'tasks_per_100':100*counts['tasks']/n,
             'fill_bounds':[counts['filled']/n,(counts['filled']+unknown)/n]}
     for metric,a,b in [('precision','correct','pred'),('recall','correct','gold'),
+                       ('order_error','reordered','orderable'),('interception','blocked','errors'),
+                       *((f'semantic{i}',f'valid{i}',f'n{i}') for i in range(1,4)),
+                       *((f'over{i}',f'extra{i}',f'n{i}') for i in (2,3)),
                        ('false_share','false','alerts'),('false_positive_rate','false','correct'),
                        ('miss_rate','miss','errors'),('retention','retained','cross'),
                        ('fill','filled','people'),('undecided','无法判断','people'),

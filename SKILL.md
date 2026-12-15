@@ -29,6 +29,10 @@ python collect.py URL --html people.json --format json --out SNAP
 
    每项分别引用保留主语、研究动作及用途的完整原句。第二、第三项分别说明独立贡献。共用摘录、跨学科组合或易混语境，两份 context 都要说明排除的其他解释和剩余依据。区分材料加工与艺术创作、实验方案与设计研究、品牌或游戏机制与机械工程、数学学习与数学理论、应用算法与算法创新。人工智能与机器学习共存时核实两项贡献。线索只触发复核，未命中也须判读。主方向分歧或首项撤下时保留通过项供阶段核查，未裁决排序不得正式发布。旧指纹失效须重新盲审，不得批量补写固定值。
 
+   复核和裁决时，先从全文独立列出主线再对照候选。用 topic 写问题，object 写对象，role 和 quote 定位本人，contribution 写理论、方法、发现或作品。逐条移除其余方向后，能否仍指出本人的独立贡献？上下位换名、研究材料、单篇偶然合作、应用场景、课程和学历都不单独加项。区分跨学科计算与计算方法创新、临床服务与医学研究及器械研发、市场机制与资产定价及组织管理。同源允许分别定位，摘录重叠时双方在 context 说明差别。无据查明是无研究内容、缺归属、主线不明、未读全、语义遗漏、词表不覆盖还是判定分歧，再按缺口补查。
+
+   比较全部位置，结合自述重点、当前核心问题、独立贡献的重要性、近期持续性、可靠来源一致性和长期研究确定先后。在 context 记录相邻方向的取舍，不按网页顺序、词频、篇数或名称相似度排序。标签缺失及等级分歧逐项补证。主次顺序冲突或原首项撤下时，阶段表暂空，cards.json 的 unranked 仅列候选，完整证据在两份原判定。独立裁决者先锁定自己的次序再核对差异。在 SNAP/order.json 按人员键写入 {token,author,labels,reason}，token 为 review.fingerprint([初判记录,复核记录])，labels 仅重排全部通过项，reason 说明依据。改标签或证据须重审。换新阶段目录重新导出，未裁决时 --gate 和 --verify 都会阻断。裁决记录不自动跨批复用。
+
 6. 执行下列检查。自定义词表对三条脚本均传 --vocab。修订导出加 --previous 上次阶段目录，并在 roster.changes 按人员键记 [原因,来源,日期]。比较文件读取本次变更，范围变化单列。用量有真实日志才运行 measure.py，JSON 含 calls 数组，每项 id、stage、input、output、seconds、source，包含全部调用才标 complete 为 true。可另附 independent_reference、accepted、wall_seconds。缓存与推理已计入总量时不重复计。
 
 ~~~text
@@ -58,3 +62,4 @@ python deliver.py SNAP STAGE --verify
 
 - 预测值含冻结 token、有序 labels、命中标签 risks 数组。参考值含同一 token、status（已裁决、无法判断或证据不足）。已裁决者另填 record 指向独立记录、labels 列全有据主线、valid 列本版本逐条验真通过的预测标签。能判定某项缺证的计错，勿用未决隐藏错误。
 - counts 保存分子分母。准确率按已裁决预测项，召回按裁决主线，序位按各位置已填项，交叉保留要求至少两条主线且全部找回。false_share 按提示项、false_positive_rate 按正确项，miss_rate 按错误已填项。tasks_per_100 仅计按人合并的额外提示。未决时 fill 为空并给上下界，身份未核时不能作正式填充率。用量日志可加 people 记录同范围人数，完整调用才返回每百人 token。分层区间按人聚类，疑难组不外推。
+- semantic1–3 计该位预测项有据，rank1–3 还须同位。over2–3 计该位标签不在裁决主线内。order_error 只比较全部有效、与裁决集合相同的多方向人员。interception 计错误项进入 risks 的比例，只有 risks 代表实际拦截时才称拦截率。预测可另记布尔值 order_pending、disagreement，与 risks 合并按人计任务，排序分歧不要记成错标签。

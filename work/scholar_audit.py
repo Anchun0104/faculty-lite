@@ -170,6 +170,9 @@ def excerpt_checks(folder, profiles, rows, details):
 
 def snapshot_checks(folder, rows, details):
     out = {}
+    if folder and (folder / "cards.json").is_file():
+        cards = json.loads((folder / "cards.json").read_text(encoding="utf-8-sig"))
+        out["排序待裁决人数"] = sum("unranked" in card for card in cards.values())
     profiles = read_snapshot(folder, "profile_records.json")
     if profiles is None and folder and (folder / "index.jsonl").is_file():
         profiles = []
@@ -319,11 +322,12 @@ if __name__ == "__main__":
     parser.add_argument("--vocab", type=Path, default=VOCAB)
     parser.add_argument("--snapshot", type=Path)
     parser.add_argument("--details", action="store_true")
-    parser.add_argument("--gate", action="store_true", help="仅岗位或单位线索写入标签时返回非零状态")
+    parser.add_argument("--gate", action="store_true", help="仅岗位或单位线索写入标签，或快照有排序未决时返回非零状态")
     args = parser.parse_args()
     if args.snapshot and not args.snapshot.is_dir():
         parser.error("快照目录不存在")
     result = audit(args.csv, args.vocab, args.snapshot, args.details)
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    if args.gate and any(result[k]["标签数"] for k in ("仅岗位依据", "仅单位线索")):
+    if args.gate and (result["快照检查"].get("排序待裁决人数") or
+                      any(result[k]["标签数"] for k in ("仅岗位依据", "仅单位线索"))):
         sys.exit(3)

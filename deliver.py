@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
-from review import classify, load, packets, require, write
+from review import ORDER_PENDING, classify, load, packets, require, write
 from work.scholar_audit import RULES, VOCAB, audit, columns, digest, read_table
 
 
@@ -19,13 +19,23 @@ def assemble(root, vocab):
     labels = {r[table[0].index('专业方向')] for r in table[1:]}
     first, second = [load(root/file) for file in ('decision.json','review.json')]
     require(set(first)==set(second)==set(batch) and batch, '冻结名册与判定不一致')
+    path = root/'order.json'
+    orders = load(path) if path.exists() else {}
+    require(isinstance(orders,dict) and orders.keys()<=batch.keys() and
+            all(isinstance(v,dict) for v in orders.values()), '排序裁决与名册不符')
     rows, reviews, issues, cards = [], [], [], {}
     for i,p in enumerate(roster['people'],2):
         key = p['key']
         packet = batch[key]
         sources = packet['evidence']
         entry = sources[0]
-        items, pending = classify(packet,first[key],second[key],labels)
+        items, pending = classify(packet,first[key],second[key],labels,orders.get(key))
+        card = dict(packet=packet,decision=first[key],review=second[key],pending=pending)
+        if key in orders:
+            card['order'] = orders[key]
+        if any(issue.endswith(ORDER_PENDING) for issue in pending):
+            card['unranked'] = sorted(v['label'] for v in items)
+            items = []
         basis, urls = [], []
         for v in items:
             e = sources[v['source']]
@@ -43,7 +53,8 @@ def assemble(root, vocab):
         email = p.get('email','')
         email_url = next((e['source_url'] for e in sources if email and email in e['mailto']),'')
         level = min((v['level'] for v in items),key=['低','中','高'].index,default='待核查')
-        for field,missing in [('邮箱',not email),('职称',not entry['title']),('学科方向',not items)]:
+        for field,missing in [('邮箱',not email),('职称',not entry['title']),
+                              ('学科方向',not items and 'unranked' not in card)]:
             if missing:
                 pending.append(field+' '+p['gaps'][field])
         for issue in pending:
@@ -59,7 +70,7 @@ def assemble(root, vocab):
                '；'.join(v['label'] for v in items),'\n'.join(basis),level,'\n'.join(dict.fromkeys(urls)),
                p.get('id',''),entry['source_url'],p['first'],p['checked'],p.get('notes','')]
         rows.append(row)
-        cards[key] = dict(packet=packet,decision=first[key],review=second[key],pending=pending,row=row)
+        cards[key] = dict(card,row=row)
     return rows,reviews,issues,cards,roster,table
 
 
@@ -135,6 +146,7 @@ def workbook(path, rows, issues, roster, table, vocab, changes):
 def verify(root, out, vocab=VOCAB):
     from openpyxl import load_workbook
     rows,reviews,issues,cards,roster,table = assemble(root,vocab)
+    require(not any('unranked' in card for card in cards.values()), '尚有排序待裁决，禁止发布')
     path, = out.glob('*.csv')
     require(load(out/'cards.json')==cards, '证据卡不一致')
     require(read_table(path)==[columns(),*rows], '主表与原始证据不一致')

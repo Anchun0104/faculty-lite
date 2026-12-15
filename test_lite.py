@@ -9,7 +9,7 @@ from urllib.error import HTTPError
 
 from collect import extract, run, pause_until
 from deliver import deliver, verify
-from review import packets, write, load, classify, compact
+from review import packets, write, load, classify, compact, fingerprint
 
 
 def fixture(folder):
@@ -68,6 +68,31 @@ class Lite(unittest.TestCase):
             deliver(self.root,out)
         self.roster['people'].reverse()
         self.assertEqual(self.batch,packets(self.root,self.roster))
+
+    def test_order_gate_and_ruling(self):
+        first,peer=self.first['0'],self.second['0']
+        for v in first['items']:
+            v['context']=v['contribution']
+        peer['items']=first['items'][::-1]
+        for file,records in [('decision',self.first),('review',self.second)]:
+            (self.root/(file+'.json')).write_text(json.dumps(records),encoding='utf8')
+        stage=self.root/'stage'
+        self.assertEqual(deliver(self.root,stage)['快照检查']['排序待裁决人数'],1)
+        card=load(stage/'cards.json')['0']
+        self.assertEqual(card['row'][12],'')
+        self.assertCountEqual(card['unranked'],['教育学','数学'])
+        with self.assertRaisesRegex(ValueError,'禁止发布'):
+            verify(self.root,stage)
+        ruling=dict(token=fingerprint([first,peer]),author='fixture C',
+                    reason='独立比较两项研究的持续性',labels=['数学','教育学'])
+        for bad in [dict(ruling,author=first['author']),dict(ruling,labels=['数学']),dict(ruling,token='old')]:
+            with self.assertRaises(ValueError):
+                classify(self.batch['0'],first,peer,{'教育学','数学'},bad)
+        write(self.root/'order.json',{'0':ruling})
+        out=self.root/'resolved'
+        deliver(self.root,out)
+        self.assertEqual(verify(self.root,out)['labels'],2)
+        self.assertEqual(load(out/'cards.json')['0']['row'][12],'数学；教育学')
 
     def test_conflict(self):
         person=self.roster['people'][1]
