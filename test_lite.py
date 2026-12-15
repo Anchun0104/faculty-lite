@@ -51,6 +51,19 @@ class Lite(unittest.TestCase):
         self.root=Path(tmp.name)
         self.args,self.roster,self.batch,self.first,self.second=fixture(self.root)
 
+    def test_school_only_affiliation(self):
+        self.roster['people'][0].update(unit=self.roster['school'],department='Education')
+        batch=packets(self.root,self.roster)
+        for obj in (self.first,self.second):
+            obj['0']['token']=batch['0']['token']
+        for name,obj in [('roster',self.roster),('decision',self.first),('review',self.second)]:
+            (self.root/(name+'.json')).write_text(json.dumps(obj),encoding='utf8')
+        out=self.root/'delivery'
+        deliver(self.root,out)
+        cards=load(out/'cards.json')
+        self.assertEqual(cards['0']['row'][3:6],[self.roster['school'],'','Education'])
+        self.assertEqual(cards['1']['row'][4],'School')
+
     def test_export(self):
         out=self.root/'delivery'
         report=deliver(self.root,out)

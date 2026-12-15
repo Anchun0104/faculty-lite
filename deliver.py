@@ -64,7 +64,8 @@ def assemble(root, vocab):
         for field in ('first','checked'):
             date.fromisoformat(p[field])
         require(p['first']<=p['checked'], '核查日期异常')
-        row = [p['name'],entry['title'],p['type'],roster['school'],p['unit'],p.get('department',''),
+        faculty = '' if p['unit'].strip().casefold()==roster['school'].strip().casefold() else p['unit']
+        row = [p['name'],entry['title'],p['type'],roster['school'],faculty,p.get('department',''),
                p.get('campus',''),email,email_url,'官方明确公开' if email else p['email_status'],
                p.get('home',''),'；'.join(dict.fromkeys(v['topic'] for v in items)),
                '；'.join(v['label'] for v in items),'\n'.join(basis),level,'\n'.join(dict.fromkeys(urls)),
