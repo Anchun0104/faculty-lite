@@ -18,7 +18,10 @@ def summarize(log):
             if type(record[k]) is not int or record[k]<0:
                 raise ValueError('须填实际非负 token')
             stage['tokens']+=record[k]
-        stage['seconds']+=record['seconds']
+        if record['seconds'] is None:
+            stage['seconds']=None
+        elif stage['seconds'] is not None:
+            stage['seconds']+=record['seconds']
         stage['calls']+=1
     result = dict(stages=stages,total_tokens=None,accepted_per_hour=None)
     if calls and log.get('complete') is True and all(r.get('source') for r in calls.values()):

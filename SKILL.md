@@ -35,6 +35,12 @@ python collect.py URL --html people.json --format json --out SNAP
 
    比较全部位置，结合自述重点、当前核心问题、独立贡献的重要性、近期持续性、可靠来源一致性和长期研究确定先后。在 context 记录相邻方向的取舍，不按网页顺序、词频、篇数或名称相似度排序。标签缺失及等级分歧逐项补证。主次顺序冲突或原首项撤下时，阶段表暂空，cards.json 的 unranked 仅列候选，完整证据在两份原判定。独立裁决者先锁定自己的次序再核对差异。在 SNAP/order.json 按人员键写入 {token,author,labels,reason}，token 为 review.fingerprint([初判记录,复核记录])，labels 仅重排全部通过项，reason 说明依据。改标签或证据须重审。换新阶段目录重新导出，未裁决时 --gate 和 --verify 都会阻断。裁决记录不自动跨批复用。
 
+   双判锁定后，对等级、来源、单方遗漏及共同错误逐项复查。身份有争议时先在名册该人设置 identity_pending，写明原因，重建盲包。独立裁决先锁定主线，再逐一检查两方引文的本人归属、语境、时效、贡献及反证。不得按票数或等级大小决定。保留原件，另存 SNAP/adjudication.json，以人员键索引 {author,token,items}，token 为 review.fingerprint([完整人员包,初判记录,复核记录])，人员包用 packets 返回值。items 以标签为键，每项写 result（通过、拒绝或补证）和具体 reason。通过项还写裁定 level、按优先顺序列出已独立验真的 valid（decision、review 的一个或两个），低等级另写 limit。首个合格来源用于展示。另一方无效时记录排除理由。两方一致仍可拒绝。无裁决的分歧进入待办。
+
+   双方未提出或两份原引文都不成立时，另附 discovery，含真实 author 和完整 item，discovery_token 为 review.fingerprint(discovery)。通过时 valid 只列 discovery，须由提出者之外的独立裁决员验真。先判完各项，再按全部保留项定序。有逐项裁决时 order.json 的 token 改用 review.fingerprint([初判记录,复核记录,逐项裁决记录])。原首项撤下、首项改变及保留多项且集合变化时也需复核排序。裁决证据在 cards.json，复用已独立验收且不变的整卡时连同 adjudication、order 分别合并，禁止跨版本换指纹。--verify 和 --gate 对未决返回非零。
+
+   按实际研究问题区分个体健康与群体预防、基础机制和患者诊疗，临床服务不单列临床医学。护理干预看护理贡献。普通软件使用不支持网络安全，需有安全机制或防护研究。交通工程须看交通系统的工程贡献，政策、空间规划或物流应用本身不够。删除标签后回原证据重判。
+
 6. 执行下列检查。自定义词表对三条脚本均传 --vocab。修订导出加 --previous 上次阶段目录，并在 roster.changes 按人员键记 [原因,来源,日期]。比较文件读取本次变更，范围变化单列。用量有真实日志才运行 measure.py，JSON 含 calls 数组，每项 id、stage、input、output、seconds、source，包含全部调用才标 complete 为 true。可另附 independent_reference、accepted、wall_seconds。缓存与推理已计入总量时不重复计。
 
 ~~~text
@@ -48,7 +54,7 @@ python deliver.py SNAP STAGE --verify
 ## 减少重复复核
 
 - 可用 `python review.py SNAP --compact`。每个来源首轮最多取 Research、Bio、Interests、Expertise、Projects 和 Publications 区域中前三个完整段落或条目。没有提取到相关段时保留本人整块。来源可用 `passages` 覆写选段，连续原文须包含主体、时间、反证和研究动作。手选片段会扩展到原句，常见英文缩写和首字母按原句保留。texts 对相同段落去重，sources 每项依次为原来源序号、段索引数组、URL、块号。遇到多义、遗漏、否定或材料不足时两方各自展开原文。只分发盲包与规则词表。两份判断锁定后再展开 --details 的按人任务，每行限已对账的一人，各标签分别存结论。
-- 可另加 `--reuse PREVIOUS`。独立验收通过后由验收方在 PREVIOUS/approved.json 逐键登记 `review.fingerprint(cards[key])`，空白、低等级、未决及变化项仍重审。保留旧卡与验收出处。新目录 reused.json 仅给合并方，将其中各键的 decision 和 review 分别并入两份新判定，禁止覆盖重名键，随后照常导出和核验。指纹不能证明验收方真实独立。
+- 可另加 `--reuse PREVIOUS`。独立验收通过后由验收方在 PREVIOUS/approved.json 逐键登记 `review.fingerprint(cards[key])`，空白、低等级、未决及变化项仍重审。保留旧卡与验收出处。新目录 reused.json 仅给合并方，将其中各键的 decision、review 和已验收的 adjudication、order 分别并入对应文件，禁止覆盖重名键，随后照常导出和核验。指纹不能证明验收方真实独立。
 
 ## 分级补查
 

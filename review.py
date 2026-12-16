@@ -151,7 +151,7 @@ def order_conflict(left, right):
     return ''
 
 
-def classify(packet, first, second, labels, ruling=None):
+def classify(packet, first, second, labels, ruling=None, adjudication=None):
     accepted, pending = [], []
     sides = []
     for side,record in zip(('初判','复核'),(first,second)):
@@ -169,17 +169,59 @@ def classify(packet, first, second, labels, ruling=None):
     require(first['author'].strip().casefold()!=second['author'].strip().casefold(), '不能自审')
     proposed,other = sides
     order_issue = order_conflict(list(proposed),list(other))
-    contributions = [set(),set()]
-    for label,item in proposed.items():
-        peer = other.get(label)
-        if peer is None:
-            pending.append(label+' 复核缺失')
+    decisions = {}
+    inputs = [first,second]
+    authors = {r['author'].strip().casefold() for r in inputs}
+    if adjudication is not None:
+        judge = adjudication['author'].strip().casefold()
+        decisions = adjudication['items']
+        require(judge and judge not in authors and adjudication['token']==fingerprint([packet,*inputs])
+                and isinstance(decisions,dict) and decisions and decisions.keys()<=labels,
+                '逐项裁决无效或已过期')
+        inputs.append(adjudication)
+    contributions = defaultdict(set)
+    candidates = proposed | other
+    for label,d in decisions.items():
+        require(d['result'] in ('通过','拒绝','补证') and d['reason'].strip(), '缺裁决结论或理由')
+        if label not in candidates or 'discovery' in d:
+            discovery = d['discovery']
+            author = discovery['author'].strip().casefold()
+            require(author and author not in authors and author!=judge and discovery['item']['label']==label
+                    and d['discovery_token']==fingerprint(discovery),
+                    '新增方向须独立提出并复核')
+            candidates[label] = discovery['item']
+    for label in candidates:
+        d = decisions.get(label)
+        if d and d['result']!='通过':
+            if d['result']=='补证':
+                pending.append(label+' 补证 '+d['reason'])
             continue
         try:
-            require(peer['level']==item['level'] and item['level'] in ('高','中','低'), '等级不一致或无效')
+            if d:
+                valid = d['valid']
+                require(isinstance(valid,list) and valid and len(set(valid))==len(valid)
+                        and set(valid)<=({'discovery'} if 'discovery' in d
+                                         else {'decision','review'}), '须指定独立验真的来源')
+                sources = {'decision':proposed,'review':other,'discovery':candidates}
+                require(all(label in sources[n] for n in valid), '裁决引用了未提出该项的一方')
+                checks = [(name,sources[name][label]) for name in valid]
+                item = dict(checks[0][1],level=d['level'],reason=d['reason'])
+                if d['level']=='低':
+                    require(d.get('limit','').strip(), '须说明裁决推断局限')
+                if 'limit' in d:
+                    item['limit'] = d['limit']
+                checks.append(('final',item))
+            else:
+                require(label in proposed, '初判缺失')
+                require(label in other, '复核缺失')
+                item,peer = proposed[label],other[label]
+                require(peer['level']==item['level'], '等级不一致或无效')
+                require(item['source']==peer['source'], '证据来源不同，须裁决')
+                checks = [('decision',item),('review',peer)]
             claims = []
             risks = set()
-            for i,check in enumerate((item,peer)):
+            for i,check in checks:
+                require(check['level'] in ('高','中','低'), '等级无效')
                 require(check['result']=='通过' and check['kind'] in ('本人研究陈述','个人研究字段','本人项目','连续成果'),
                         '证据资格待核')
                 require(all(check[k].strip() for k in ('role','topic','reason','quote','limit','time')), '缺复核信息')
@@ -192,12 +234,13 @@ def classify(packet, first, second, labels, ruling=None):
                 require(isinstance(check.get('contribution'),str), '缺研究贡献')
                 claim = ' '.join(check['contribution'].casefold().split()).strip(' .。!！')
                 require(claim and claim not in contributions[i], '缺独立研究贡献或与前项重复')
-                claims.append(claim)
-                risks.update(context_review(sides[i],label,check['quote']))
-                if label!=next(iter(sides[i])) and any(
+                claims.append((i,claim))
+                scope = candidates if d else (proposed if i=='decision' else other)
+                risks.update(context_review(scope,label,check['quote']))
+                if label!=next(iter(scope)) and any(
                         t!=label and v.get('source')==n and isinstance(v.get('quote'),str)
                         and v['quote'].strip() and (v['quote'] in check['quote'] or check['quote'] in v['quote'])
-                        for t,v in sides[i].items()):
+                        for t,v in scope.items()):
                     risks.add('摘录重叠，须区分每项贡献')
                 if check['kind']=='连续成果':
                     works=check['works']
@@ -211,23 +254,34 @@ def classify(packet, first, second, labels, ruling=None):
                     require(check['level']!='高' and check['details'].strip(), '项目或成果需另核角色与连续性')
                 if check['level']=='低':
                     require(check['limit'] not in ('无','无局限','无明显局限'), '缺推断限制')
-            require(item['source']==peer['source'], '证据来源不同，须裁决')
             if risks:
-                require(all(isinstance(v.get('context'),str) and v['context'].strip() for v in (item,peer)), '需语境复核：'+'、'.join(sorted(risks)))
-            for seen,claim in zip(contributions,claims):
-                seen.add(claim)
+                require(all(isinstance(v.get('context'),str) and v['context'].strip()
+                            for _,v in checks), '需语境复核：'+'、'.join(sorted(risks)))
+            final = claims[-1][1] if d else claims[0][1]
+            require(final not in contributions['final'], '与已通过贡献重复')
+            for i,claim in claims:
+                contributions[i].add(claim)
+            contributions['final'].add(final)
             accepted.append(item)
         except (KeyError,ValueError,TypeError,AttributeError) as exc:
             pending.append(label+' '+str(exc))
-    pending.extend(label+' 初判缺失' for label in other if label not in proposed)
-    if accepted and (first['items'][0] is not accepted[0] or
-                     second['items'][0] is not other[accepted[0]['label']]):
+    require(len(accepted)<=3, '裁决保留项超过三项')
+    kept = [v['label'] for v in accepted]
+    if accepted and any(not r['items'] or not isinstance(r['items'][0],dict)
+                        or r['items'][0].get('label')!=kept[0] for r in (first,second)):
         order_issue = order_issue or '原主方向未通过'
+    if decisions and len(kept)>1 and (kept!=list(proposed) or kept!=list(other)):
+        order_issue = order_issue or '保留集合变化'
+    if decisions and ruling is not None and len(kept)>1:
+        order_issue = order_issue or '独立裁决更正排序'
+    if decisions and not accepted and not pending:
+        order_issue = ''
     if ruling is not None:
+        require(not pending, '逐项未决不能裁决排序')
         by_label = {v['label']:v for v in accepted}
-        require(order_issue and accepted and ruling.get('token')==fingerprint([first,second])
+        require(order_issue and accepted and ruling.get('token')==fingerprint(inputs)
                 and all(isinstance(ruling.get(k),str) and ruling[k].strip() for k in ('author','reason'))
-                and ruling['author'].strip().casefold() not in {s['author'].strip().casefold() for s in (first,second)}
+                and ruling['author'].strip().casefold() not in authors
                 and isinstance(ruling.get('labels'),list) and len(ruling['labels'])==len(by_label)
                 and all(t in ruling['labels'] for t in by_label),
                 '排序裁决无效或已过期')
@@ -241,13 +295,14 @@ def reuse(batch, cards, approved, labels):
     reused = {}
     for key,packet in batch.items():
         card = cards.get(key)
-        if not card or card['packet'] != packet or card['pending'] or not card['decision']['items']:
+        if (not card or card['packet'] != packet or card['pending']
+                or 'unranked' in card or 'unresolved' in card):
             continue
         if approved.get(key) != fingerprint(card):
             continue
-        items,pending = classify(packet,card['decision'],card['review'],labels)
+        items,pending = classify(packet,card['decision'],card['review'],labels,card.get('order'),card.get('adjudication'))
         if items and not pending and all(v['level']!='低' for v in items):
-            reused[key] = {k:card[k] for k in ('decision','review')}
+            reused[key] = {k:card[k] for k in ('decision','review','adjudication','order') if k in card}
     return reused
 
 

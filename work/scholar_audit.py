@@ -168,11 +168,28 @@ def excerpt_checks(folder, profiles, rows, details):
             "路径或哈希异常行数": len(invalid), "异常行号": sorted(invalid) if details else sorted(invalid)[:3]}
 
 
-def snapshot_checks(folder, rows, details):
+def snapshot_checks(folder, rows, details, labels):
     out = {}
     if folder and (folder / "cards.json").is_file():
         cards = json.loads((folder / "cards.json").read_text(encoding="utf-8-sig"))
         out["排序待裁决人数"] = sum("unranked" in card for card in cards.values())
+        out["逐项未决人数"] = sum("unresolved" in c for c in cards.values())
+        out["逐项裁决"] = dict(Counter(d["result"] for c in cards.values()
+                                     for d in c.get("adjudication",{}).get("items",{}).values()))
+        if any("decision" in c for c in cards.values()):
+            if __name__ == "__main__":
+                sys.path.insert(0,str(ROOT))
+            from review import classify
+            if len(cards)!=len(rows):
+                raise ValueError("证据卡人数不符")
+            for i,(key,c) in enumerate(cards.items(),2):
+                items,issues = classify(c["packet"],c["decision"],c["review"],labels,
+                                        c.get("order"),c.get("adjudication"))
+                if (key!=c["packet"]["key"] or (issues and "unresolved" not in c)
+                        or [v.strip() for v in c["row"]]!=rows[i]
+                        or ("unranked" not in c and "unresolved" not in c
+                            and "；".join(v["label"] for v in items)!=rows[i][12])):
+                    raise ValueError("逐标签裁决与主表不符")
     profiles = read_snapshot(folder, "profile_records.json")
     if profiles is None and folder and (folder / "index.jsonl").is_file():
         profiles = []
@@ -278,7 +295,7 @@ def audit(path, vocab=VOCAB, folder=None, details=False):
                         "不同编号组": sum(len({rows[i][16] for i in g if rows[i][16]}) > 1 for g in duplicates),
                         "方向不一致组": sum(len({rows[i][12] for i in g}) > 1 for g in duplicates),
                         "行号": duplicates if details else [g[:5] for g in duplicates[:2]]}
-    checks = snapshot_checks(folder, rows, details)
+    checks = snapshot_checks(folder, rows, details, labels)
     reviews = read_snapshot(folder, "label_reviews.json")
     csv_sha = digest(path)
     if reviews is None:
@@ -322,12 +339,16 @@ if __name__ == "__main__":
     parser.add_argument("--vocab", type=Path, default=VOCAB)
     parser.add_argument("--snapshot", type=Path)
     parser.add_argument("--details", action="store_true")
-    parser.add_argument("--gate", action="store_true", help="仅岗位或单位线索写入标签，或快照有排序未决时返回非零状态")
+    parser.add_argument("--gate", action="store_true", help="仅岗位或单位线索写入标签，或快照有逐项或排序未决时返回非零状态")
     args = parser.parse_args()
     if args.snapshot and not args.snapshot.is_dir():
         parser.error("快照目录不存在")
     result = audit(args.csv, args.vocab, args.snapshot, args.details)
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    if args.gate and (result["快照检查"].get("排序待裁决人数") or
+    index = result["快照检查"]["逐标签复核"]
+    if args.gate and (isinstance(index,dict) and (index["未匹配或重复项"] or index["无效索引条数"]) or
+                      result["快照检查"].get("排序待裁决人数") or
+                      result["快照检查"].get("逐项未决人数") or
+                      "标签数量、重复或词表异常" in result["异常线索"] or
                       any(result[k]["标签数"] for k in ("仅岗位依据", "仅单位线索"))):
         sys.exit(3)

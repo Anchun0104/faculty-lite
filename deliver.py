@@ -19,18 +19,31 @@ def assemble(root, vocab):
     labels = {r[table[0].index('专业方向')] for r in table[1:]}
     first, second = [load(root/file) for file in ('decision.json','review.json')]
     require(set(first)==set(second)==set(batch) and batch, '冻结名册与判定不一致')
-    path = root/'order.json'
-    orders = load(path) if path.exists() else {}
-    require(isinstance(orders,dict) and orders.keys()<=batch.keys() and
-            all(isinstance(v,dict) for v in orders.values()), '排序裁决与名册不符')
+
+    def rulings(name):
+        path = root/name
+        records = load(path) if path.exists() else {}
+        require(isinstance(records,dict) and records.keys()<=batch.keys() and
+                all(isinstance(v,dict) for v in records.values()), '裁决与名册不符')
+        return records
+
+    orders = rulings('order.json')
+    judgments = rulings('adjudication.json')
     rows, reviews, issues, cards = [], [], [], {}
     for i,p in enumerate(roster['people'],2):
         key = p['key']
         packet = batch[key]
         sources = packet['evidence']
         entry = sources[0]
-        items, pending = classify(packet,first[key],second[key],labels,orders.get(key))
+        items, pending = classify(packet,first[key],second[key],labels,orders.get(key),judgments.get(key))
         card = dict(packet=packet,decision=first[key],review=second[key],pending=pending)
+        if key in judgments:
+            card['adjudication'] = judgments[key]
+        if p.get('identity_pending'):
+            pending.append('身份待核 '+p['identity_pending'])
+            items = []
+        if pending:
+            card['unresolved'] = pending.copy()
         if key in orders:
             card['order'] = orders[key]
         if any(issue.endswith(ORDER_PENDING) for issue in pending):
@@ -43,13 +56,15 @@ def assemble(root, vocab):
             urls.append(url)
             reason = v['reason']
             if v['level']=='低':
-                reason = '推断，'+reason+'，'+v['limit']
+                reason = '推断，'+reason.removeprefix('推断')+'，'+v['limit']
                 pending.append(v['label']+' 低置信度，'+v['limit'])
             require(not re.search('[｜\r\n]',reason), '短理由不能分行或包含分隔符')
             basis.append('｜'.join([v['label'],v['level'],reason]))
             reviews.append(dict(row=i,person=key,label=v['label'],level=v['level'],
                                 decision='decision.json#'+key,review='review.json#'+key,
                                 evidence=e['sha256'],locator=f"{url} block {e['block']}",result='通过'))
+            if key in judgments and v['label'] in judgments[key]['items']:
+                reviews[-1]['adjudication'] = 'adjudication.json#'+key
         email = p.get('email','')
         email_url = next((e['source_url'] for e in sources if email and email in e['mailto']),'')
         level = min((v['level'] for v in items),key=['低','中','高'].index,default='待核查')
@@ -159,7 +174,8 @@ def verify(root, out, vocab=VOCAB):
                 '工作簿与原始证据不一致')
     finally:
         book.close()
-    return dict(rows=len(rows),labels=len(reviews),pending=len(issues))
+    return dict(rows=len(rows),labels=len(reviews),pending=len(issues),
+                unresolved=sum('unresolved' in c for c in cards.values()))
 
 
 def deliver(root, out, vocab=VOCAB, previous=None):
@@ -213,7 +229,8 @@ if __name__=='__main__':
     parser.add_argument('--vocab',type=Path,default=VOCAB)
     args=parser.parse_args()
     if args.verify:
-        print(verify(args.root,args.out,args.vocab))
-        raise SystemExit(0)
+        check=verify(args.root,args.out,args.vocab)
+        print(check)
+        raise SystemExit(3 if check['unresolved'] else 0)
     result=deliver(args.root,args.out,args.vocab,args.previous)
     print(json.dumps({k:result[k] for k in ('数据行','标签项','非空占比','异常线索','重复线索')},ensure_ascii=False))
