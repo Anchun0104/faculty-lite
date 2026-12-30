@@ -55,10 +55,11 @@ CJK_SUFFIX_RE = re.compile(
 NON_RESEARCH_HINT = re.compile(
     r'\b(?:ph\.?d\.?|m\.?sc\.?|b\.?sc\.?|bachelor|master|doctoral|dissertation|thesis|teaches|teaching|courses?\s+(?:in|on)|'
     r'professor\s+of|department\s+of|school\s+of|faculty\s+of|team\s+(?:with|has)\s+expertise|award|prize|fellowship|'
+    r'formerly|previously|prior\s+to|used\s+to|retired\s+from|administrator|curriculum|syllabus|'
     r'(?:using|uses?|used|apply(?:ing)?|applies|employ(?:s|ing)?)\s+(?:\w+\s+){0,3}(?:machine\s+learning|deep\s+learning|ai|python|matlab|software|tools?|methods?|techniques?)|'
     r'(?:machine\s+learning|deep\s+learning|ai|llm|data|software|simulation)[- ]based|'
     r'funded|grant|projects?|co-?author(?:ed)?|et\s+al\.|vol\.|pp\.)\b|'
-    r'博士学位|硕士学位|学士学位|任教于|讲授课程|团队专长|获奖|资助项目|主持项目|参与项目|(?:利用|使用|运用)(?:机器学习|深度学习|人工智能|软件|工具)',
+    r'博士学位|硕士学位|学士学位|任教于|讲授课程|团队专长|获奖|资助项目|主持项目|参与项目|曾任|曾从事|此前|系统管理员|(?:利用|使用|运用)(?:机器学习|深度学习|人工智能|软件|工具)',
     re.I,
 )
 QUOTE_TRANSLATE = str.maketrans({
@@ -222,9 +223,9 @@ def packets(folder, roster, vocab=VOCAB):
 
 def sentence_boundaries(text):
     boundaries = [0]
-    for boundary in re.finditer(r'(?<=[.!?])\s+(?=[A-Z0-9])|(?<=[。！？])\s*',text):
+    for boundary in re.finditer(r'(?<=[.!?])\s+(?=\S)|(?<=[。！？])\s*',text):
         end = boundary.start()
-        if re.search(r'(?:\b(?:Dr|Prof|Mr|Ms|Mrs|St|Jr|Sr|vs|etc|al|Fig|No|Dept|Univ)|\b[A-Z]|\b(?:[A-Z][a-z]?\.)+[A-Z][a-z]?)\.$',
+        if re.search(r'(?:\b(?:Dr|Prof|Mr|Ms|Mrs|St|Jr|Sr|vs|etc|al|Fig|No|Dept|Univ|e\.g|i\.e|E\.g|I\.e)|\b[A-Z]|\b(?:[A-Z][a-z]?\.)+[A-Z][a-z]?)\.$',
                      text[max(0,end-24):end]):
             continue
         boundaries.append(boundary.end())
@@ -240,12 +241,68 @@ def split_sentences(text):
     return [s for a, b in zip(bounds, bounds[1:]) if (s := text[a:b].strip())]
 
 
+POLICY_FILE = 'review_policy.json'
+
+
+def save_review_policy(folder, mode):
+    require(mode in ('strict', 'precision'), '复核模式须为 strict 或 precision')
+    path = folder / POLICY_FILE
+    tmp = folder / f'.{POLICY_FILE}.tmp'
+    tmp.write_text(json.dumps({'mode': mode}, ensure_ascii=False, indent=2), encoding='utf8')
+    tmp.replace(path)
+    return path
+
+
+def resolve_strict_mode(folder=None, roster=None, explicit=False):
+    if explicit:
+        return True
+    if isinstance(roster, dict) and str(roster.get('review_mode', '')).strip().casefold() == 'strict':
+        return True
+    if folder is not None:
+        policy_path = Path(folder) / POLICY_FILE
+        if policy_path.is_file():
+            policy = load(policy_path)
+            if isinstance(policy, dict) and str(policy.get('mode', '')).strip().casefold() == 'strict':
+                return True
+    return False
+
+
 def sentence_context(text, quote):
     boundaries = sentence_boundaries(text)
     for match in re.finditer(re.escape(quote),text):
         left = max(p for p in boundaries if p<=match.start())
         right = min(p for p in boundaries if p>=match.end())
         yield text[left:right].strip()
+
+
+def _find_sentence_matches(text, quote):
+    if not text or not quote:
+        return []
+    hits = list(dict.fromkeys(s for s in sentence_context(text, quote) if s))
+    if hits:
+        return hits
+    norm_text = normalize_quote_text(text)
+    norm_quote = normalize_quote_text(quote)
+    if norm_quote and norm_quote in norm_text:
+        return list(dict.fromkeys(s for s in sentence_context(norm_text, norm_quote) if s))
+    return []
+
+
+def expanded_quote_contexts(evidence_item, quote):
+    """Recover full sentences containing quote from passages first, falling back to full block text."""
+    hits = []
+    if isinstance(evidence_item, dict):
+        for p in evidence_item.get('passages') or ():
+            if isinstance(p, str) and quote_in_text(quote, p):
+                hits.extend(_find_sentence_matches(p, quote))
+        if not hits:
+            text = evidence_item.get('text', '')
+            if isinstance(text, str):
+                hits.extend(_find_sentence_matches(text, quote))
+    elif isinstance(evidence_item, str):
+        hits.extend(_find_sentence_matches(evidence_item, quote))
+    unique = list(dict.fromkeys(hits))
+    return unique or ([quote] if isinstance(quote, str) and quote.strip() else [])
 
 
 def packet_spans(packet):
@@ -367,7 +424,10 @@ def validate_single_check(check, label, scope, packet, contributions, side_key):
     require(isinstance(check.get('contribution'),str), '缺研究贡献')
     claim = ' '.join(check['contribution'].casefold().split()).strip(' .。!！')
     require(claim and claim not in contributions[side_key], '缺独立研究贡献或与前项重复')
-    risks = set(context_review(scope, label, check['quote']))
+    full_contexts = expanded_quote_contexts(e, check['quote'])
+    risks = set()
+    for ctx_text in dict.fromkeys([check['quote'], *full_contexts]):
+        risks.update(context_review(scope, label, ctx_text))
     if label!=next(iter(scope)) and any(
             t!=label and v.get('source')==n and isinstance(v.get('quote'),str)
             and v['quote'].strip() and (quote_in_text(v['quote'], check['quote']) or quote_in_text(check['quote'], v['quote']))
@@ -438,8 +498,12 @@ def classify(packet, first, second, labels, ruling=None, adjudication=None, fast
                 return [], [f'{label} {exc}']
             if item['level'] != '高' or item['kind'] not in ('本人研究陈述', '个人研究字段'):
                 return [], [f'{label} 中低置信度或项目成果记录须独立双盲复核']
-            if risks or NON_RESEARCH_HINT.search(item['quote']):
+            full_contexts = expanded_quote_contexts(evidence[item['source']], item['quote'])
+            if risks or any(NON_RESEARCH_HINT.search(s) for s in [item['quote'], *full_contexts]):
                 return [], [f'{label} 存在语境或干扰线索，须独立双盲复核']
+            norm_q = normalize_quote_text(item['quote'])
+            if any(len(norm_q) < len(normalize_quote_text(s)) * 0.85 for s in full_contexts):
+                return [], [f'{label} 摘录未覆盖完整原句语境，须独立双盲复核']
             contributions['decision'].add(claim)
             greenlight_items.append(item)
         return greenlight_items, []
@@ -571,7 +635,7 @@ def needs_double_review(packet, first_record, labels, strict=False):
     return not accepted or bool(pending)
 
 
-def reuse(batch, cards, approved, labels):
+def reuse(batch, cards, approved, labels, strict_greenlight=False):
     reused = {}
     for key,packet in batch.items():
         card = cards.get(key)
@@ -581,7 +645,9 @@ def reuse(batch, cards, approved, labels):
             continue
         if approved.get(key) != fingerprint(card):
             continue
-        items,pending = classify(packet,card['decision'],card.get('review'),labels,card.get('order'),card.get('adjudication'))
+        card_strict = strict_greenlight or card.get('review_mode') == 'strict'
+        items,pending = classify(packet,card['decision'],card.get('review'),labels,
+                                 card.get('order'),card.get('adjudication'),strict_greenlight=card_strict)
         if items and not pending and all(v['level']!='低' for v in items):
             reused[key] = {k:card[k] for k in ('decision','review','adjudication','order') if k in card}
     return reused
@@ -712,7 +778,7 @@ def merge_reused(folder):
     return merged_counts
 
 
-def approve_stage(stage, keys=None, vocab=VOCAB):
+def approve_stage(stage, keys=None, vocab=VOCAB, strict_review=False):
     from work.scholar_audit import read_table
     cards_path = stage / 'cards.json'
     require(cards_path.is_file(), '阶段目录缺少 cards.json')
@@ -733,14 +799,16 @@ def approve_stage(stage, keys=None, vocab=VOCAB):
             and 'unresolved' not in card
         )
         if eligible:
+            card_strict = strict_review or card.get('review_mode') == 'strict'
             items, pending = classify(
                 card['packet'], card['decision'], card.get('review'),
                 labels, card.get('order'), card.get('adjudication'),
+                strict_greenlight=card_strict,
             )
             eligible = bool(items) and not pending and all(v['level'] != '低' for v in items)
         if not eligible:
             if keys is not None:
-                raise ValidationError(f'人员 {key} 未通过独立验收复用门槛（快速模式、未决、空白或低置信度不可登记）')
+                raise ValidationError(f'人员 {key} 未通过独立验收复用门槛（快速模式、未决、空白、低置信度或未满足严格双盲不可登记）')
             continue
         approved[key] = fingerprint(card)
     out = stage / 'approved.json'
@@ -794,7 +862,7 @@ if __name__=='__main__':
     parser.add_argument('--vocab',type=Path,default=VOCAB)
     parser.add_argument('--compact',action='store_true')
     parser.add_argument('--needs-review',action='store_true',help='筛出未通过精准风险绿通、需进入独立双盲复核的盲包')
-    parser.add_argument('--strict-review',action='store_true',help='配合 --needs-review 使用最严单向绿通（所有多方向均强制进入双盲复核）')
+    parser.add_argument('--strict-review',action='store_true',help='启用最严单向绿通（所有多方向强制双盲，并写入 review_policy.json 贯穿后续导出与审计）')
     parser.add_argument('--shard',type=int,help='按每片最多 N 人将盲包拆入 SNAP/shards/，便于大校并行处理')
     parser.add_argument('--merge-parts',choices=('decision','review','adjudication','order'),help='将 SNAP/shards/<name>_*.json 安全合并至 SNAP/<name>.json（禁止覆盖重名键）')
     parser.add_argument('--reuse',type=Path,help='已独立验收的阶段目录，含 approved.json')
@@ -817,20 +885,25 @@ if __name__=='__main__':
             raise SystemExit(0)
         if args.approve:
             key_list = [k.strip() for k in args.keys.split(',') if k.strip()] if args.keys else None
-            print(json.dumps(approve_stage(root, keys=key_list, vocab=args.vocab), ensure_ascii=False))
+            print(json.dumps(approve_stage(root, keys=key_list, vocab=args.vocab, strict_review=args.strict_review), ensure_ascii=False))
             raise SystemExit(0)
-        batch=packets(root,load(root/'roster.json'),args.vocab)
+        roster=load(root/'roster.json')
+        strict_mode=resolve_strict_mode(root, roster, args.strict_review)
+        if args.strict_review:
+            save_review_policy(root, 'strict')
+        batch=packets(root,roster,args.vocab)
         table=read_table(args.vocab)
         labels={r[table[0].index('专业方向')] for r in table[1:]}
         if args.reuse:
-            reused=reuse(batch,load(args.reuse/'cards.json'),load(args.reuse/'approved.json'),labels)
+            reused=reuse(batch,load(args.reuse/'cards.json'),load(args.reuse/'approved.json'),labels,
+                         strict_greenlight=strict_mode)
             write(root/'reused.json',reused)
             batch={k:p for k,p in batch.items() if k not in reused}
         if args.needs_review:
             decisions=load(root/'decision.json') if (root/'decision.json').is_file() else {}
             existing=load(root/'review.json') if (root/'review.json').is_file() else {}
             target={k:p for k,p in batch.items()
-                    if k not in existing and needs_double_review(p,decisions.get(k),labels,strict=args.strict_review)}
+                    if k not in existing and needs_double_review(p,decisions.get(k),labels,strict=strict_mode)}
             payload={k:compact(p) for k,p in target.items()} if args.compact else target
             write(root/'blind_review.json',payload)
             if args.shard:

@@ -23,8 +23,8 @@ description: 使用 Faculty Lite 2.0 采集高校学者公开信息、提取并�
 | 适用场景 | 绝大多数正式建库（兼顾高准确率与低成本） | 冻结评测、学术验收基线 | 单窗口快速试跑、全校摸底初筛 |
 | 复核机制 | 高置信、独立无重叠且零语境/干扰风险的研究陈述可绿通；空白、中低置信、项目成果、摘录重叠及任何语境/干扰线索强制双盲 | 仅单方向无风险高置信绿通，所有多方向强制双盲 | 单判直出，**依然强制**原文回查、词表、独立贡献与语境说明硬门槛 |
 | 筛选命令 | `python review.py SNAP --compact --needs-review` | `python review.py SNAP --compact --needs-review --strict-review` | 跳过 `review.json` |
-| 导出命令 | `python deliver.py SNAP STAGE` | `python deliver.py SNAP STAGE` | `python deliver.py SNAP STAGE --fast` |
-| 审计门禁 | `python work/scholar_audit.py ... --gate` | `python work/scholar_audit.py ... --gate` | `python work/scholar_audit.py ... --gate --allow-fast` |
+| 导出命令 | `python deliver.py SNAP STAGE` | `python deliver.py SNAP STAGE --strict-review`（若已跑过 `--strict-review` 筛选则自动继承 `review_policy.json`） | `python deliver.py SNAP STAGE --fast` |
+| 审计门禁 | `python work/scholar_audit.py ... --snapshot STAGE --gate` | `python work/scholar_audit.py ... --snapshot STAGE --gate --strict-review` | `python work/scholar_audit.py ... --snapshot STAGE --gate --allow-fast` |
 
 ---
 
@@ -153,8 +153,8 @@ python deliver.py SNAP STAGE --verify --fast
 ```
 
 - 修订导出可加 `--previous OLD_STAGE`，并在 `roster.changes` 按人员键记 `[原因, 证据URL, 变更日期]` 或按字段细分 `{"字段名": [...], "*": [...]}`；可用 `roster.revision_tag` 和 `roster.version_suffix` 控制文件名。
-- 退出码 `3` 表示存在未决项、岗位/单位依据混入或快速模式项未获 `--allow-fast` 放行，须逐项处理后重验。
-- `--verify` 会从原始快照重新验证主表 CSV、XLSX 工作簿、`cards.json` 与 `label_reviews.json` 的逐格一致性。
+- 退出码 `3` 表示存在未决项、岗位/单位依据混入、审计材料缺失（未传 `--snapshot` 或缺 `label_reviews.json`/`cards.json`）或快速模式项未获 `--allow-fast` 放行，须逐项处理后重验。
+- `--verify` 会从原始快照重新验证主表 CSV、XLSX 全工作表（含公式与汇总值）、`cards.json` 与 `label_reviews.json` 的逐格一致性。
 - 正式交付前仍须完成通用规则第 13 节人工/语义抽查与统计核对，按第 14 节向用户汇报文件、范围、已核人数、缺口、受限及未决，并保存 `task_state.md`。
 
 ---
@@ -177,8 +177,10 @@ python review.py NEW_SNAP --merge-reused
 ### 5.2 分级补查（`supplement.py`）
 
 ```bash
-# 从冻结名册自动发现缺失学科方向人员的补查起点与候选链接
+# 从冻结名册自动发现缺失学科方向人员的补查起点与候选链接（自动结合 SNAP/decision.json 或 --stage 识别空白/低置信/待核缺口）
 python supplement.py SNAP SNAP/roster.json SNAP/roster_plan.json --roster
+# 若已有阶段导出目录，可加 --stage STAGE 联合识别缺口
+python supplement.py SNAP SNAP/roster.json SNAP/roster_plan.json --roster --stage STAGE
 
 # 核准渠道并按 tier 1–5 整理 plan.json 后，检查下一轮计划
 python supplement.py SNAP SNAP/plan.json SNAP/round_01.json

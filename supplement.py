@@ -85,11 +85,86 @@ def next_sources(people, history, attempted=()):
     return rows,pending
 
 
-def plan_from_roster(folder, roster, history):
+def _inferred_subject_gaps(folder, roster, vocab=None, stage=None):
+    from review import ValidationError, classify, packets, resolve_strict_mode
+    from work.scholar_audit import VOCAB, read_table
+
+    inferred = {}
+    if stage is not None and (stage / 'cards.json').is_file():
+        cards = load(stage / 'cards.json')
+        if isinstance(cards, dict):
+            for key, card in cards.items():
+                if not isinstance(card, dict):
+                    continue
+                if card.get('unresolved'):
+                    inferred[key] = '；'.join(str(x) for x in card['unresolved'])
+                else:
+                    row = card.get('row') or []
+                    tags = (row[12] if len(row) > 12 else '').strip()
+                    level = (row[14] if len(row) > 14 else '').strip()
+                    if not tags:
+                        inferred[key] = '学科方向为空，须补查本人研究证据'
+                    elif level == '低':
+                        inferred[key] = '存在低置信度学科方向，须补查更强研究证据'
+        return inferred
+
+    dec_path = folder / 'decision.json'
+    if not dec_path.is_file():
+        return inferred
+    first = load(dec_path)
+    if not isinstance(first, dict):
+        return inferred
+    second = load(folder / 'review.json') if (folder / 'review.json').is_file() else {}
+    judgments = load(folder / 'adjudication.json') if (folder / 'adjudication.json').is_file() else {}
+    orders = load(folder / 'order.json') if (folder / 'order.json').is_file() else {}
+    vocab_path = vocab or VOCAB
+    strict_mode = resolve_strict_mode(folder, roster)
+
+    batch = None
+    labels = None
+    try:
+        batch = packets(folder, roster, vocab_path)
+        table = read_table(vocab_path)
+        labels = {r[table[0].index('专业方向')] for r in table[1:]}
+    except (ValidationError, ValueError, KeyError):
+        batch = None
+
+    for person in roster.get('people', []):
+        key = person['key']
+        rec = first.get(key)
+        if not isinstance(rec, dict):
+            inferred[key] = '尚未完成学科方向初判，须核查并补查'
+            continue
+        raw_items = rec.get('items')
+        if isinstance(raw_items, list) and not raw_items and key not in judgments:
+            inferred[key] = 'AI初判学科方向为空，须补查本人研究证据'
+            continue
+        if batch is not None and key in batch:
+            try:
+                items, pending = classify(
+                    batch[key], rec, second.get(key), labels,
+                    orders.get(key), judgments.get(key), strict_greenlight=strict_mode,
+                )
+            except ValidationError as exc:
+                inferred[key] = f'分类校验未通过（{exc}），须补查或复核'
+                continue
+            if pending:
+                inferred[key] = '；'.join(pending)
+            elif not items:
+                inferred[key] = '分类结果为空，须补查本人研究证据'
+            elif any(v.get('level') == '低' for v in items):
+                inferred[key] = '存在低置信度学科方向，须补查更强研究证据'
+        elif isinstance(raw_items, list) and any(isinstance(v, dict) and v.get('level') == '低' for v in raw_items):
+            inferred[key] = 'AI初判存在低置信度学科方向，须补查更强研究证据'
+    return inferred
+
+
+def plan_from_roster(folder, roster, history, vocab=None, stage=None):
+    inferred_gaps = _inferred_subject_gaps(folder, roster, vocab=vocab, stage=stage)
     plan, bodies, suggestions = {}, {}, {}
     for person in roster['people']:
         key = person['key']
-        reason = person.get('gaps',{}).get('学科方向')
+        reason = (person.get('gaps', {}).get('学科方向') or inferred_gaps.get(key) or '').strip()
         if not reason:
             continue
         sources = {}
@@ -143,7 +218,9 @@ if __name__=='__main__':
     parser.add_argument('folder',type=Path)
     parser.add_argument('plan',type=Path)
     parser.add_argument('report',type=Path)
-    parser.add_argument('--roster',action='store_true',help='从名册与已核准人员块生成补查方案及待核入口')
+    parser.add_argument('--roster',action='store_true',help='从名册与已核准人员块（自动结合 decision/review/adjudication 或 --stage）生成补查方案及待核入口')
+    parser.add_argument('--stage',type=Path,help='配合 --roster 指定已导出阶段目录，从 cards.json 自动识别空白、未决及低置信度学者')
+    parser.add_argument('--vocab',type=Path,help='配合 --roster 指定自定义词表路径')
     parser.add_argument('--fetch',action='store_true',help='仅请求方案中已核查许可的下一来源')
     parser.add_argument('--delay',type=float,default=1)
     parser.add_argument('--workers',type=int,default=1,help='跨不同域名并发抓取线程数（同域名始终串行限速）')
@@ -163,7 +240,7 @@ if __name__=='__main__':
     try:
         plan=load(args.plan)
         if args.roster:
-            plan,candidates=plan_from_roster(args.folder,plan,history)
+            plan,candidates=plan_from_roster(args.folder,plan,history,vocab=args.vocab,stage=args.stage)
             write(args.report,dict(plan=plan,candidates=candidates))
             raise SystemExit(0)
         rows,pending=fetch_rounds(args.folder,plan,history,args.delay,args.workers) if args.fetch else next_sources(plan,history)

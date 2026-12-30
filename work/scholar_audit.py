@@ -176,7 +176,7 @@ def excerpt_checks(folder, profiles, rows, details):
             "路径或哈希异常行数": len(invalid), "异常行号": sorted(invalid) if details else sorted(invalid)[:3]}
 
 
-def snapshot_checks(folder, rows, details, labels, card_quotes=None, card_meta=None):
+def snapshot_checks(folder, rows, details, labels, card_quotes=None, card_meta=None, strict_review=False):
     out = {}
     if folder and (folder / "cards.json").is_file():
         cards = json.loads((folder / "cards.json").read_text(encoding="utf-8-sig"))
@@ -187,7 +187,7 @@ def snapshot_checks(folder, rows, details, labels, card_quotes=None, card_meta=N
         if any("decision" in c for c in cards.values()):
             if str(ROOT) not in sys.path:
                 sys.path.insert(0,str(ROOT))
-            from review import classify
+            from review import classify, expanded_quote_contexts
             if len(cards)!=len(rows):
                 raise ValueError("证据卡人数不符")
             if card_meta is not None:
@@ -195,8 +195,12 @@ def snapshot_checks(folder, rows, details, labels, card_quotes=None, card_meta=N
             verified_quotes = 0
             for i,(key,c) in enumerate(cards.items(),2):
                 is_fast_card = c.get("mode") == "fast_candidate"
+                is_strict_card = strict_review or c.get("review_mode") == "strict"
+                if is_fast_card and is_strict_card:
+                    raise ValueError("快速模式证据卡不符合严格双盲模式")
                 items,issues = classify(c["packet"],c["decision"],c.get("review"),labels,
-                                        c.get("order"),c.get("adjudication"),fast=is_fast_card)
+                                        c.get("order"),c.get("adjudication"),
+                                        fast=is_fast_card,strict_greenlight=is_strict_card)
                 identity_blocked = any(str(x).startswith("身份待核 ") for x in c.get("unresolved", []))
                 expected_tags = "" if ("unranked" in c or identity_blocked) else "；".join(v["label"] for v in items)
                 if (key!=c["packet"]["key"] or (issues and "unresolved" not in c)
@@ -209,11 +213,15 @@ def snapshot_checks(folder, rows, details, labels, card_quotes=None, card_meta=N
                     elif not issues:
                         card_meta["greenlight"].add((i, key))
                 active_tags = set(rows[i][12].split("；")) if rows[i][12] else set()
+                evidence_list = c["packet"].get("evidence", [])
                 for v in items:
                     if v["label"] in active_tags:
                         verified_quotes += 1
                         if card_quotes is not None and v.get("quote"):
-                            card_quotes[i][v["label"]].append(v["quote"])
+                            src_idx = v.get("source")
+                            ev = evidence_list[src_idx] if isinstance(src_idx, int) and 0 <= src_idx < len(evidence_list) else None
+                            for ctx_sent in dict.fromkeys([v["quote"], *(expanded_quote_contexts(ev, v["quote"]) if ev else [])]):
+                                card_quotes[i][v["label"]].append(ctx_sent)
             out["证据卡原文核对"] = {"匹配项": verified_quotes}
     profiles = read_snapshot(folder, "profile_records.json")
     if profiles is None and folder and (folder / "index.jsonl").is_file():
@@ -250,7 +258,7 @@ def columns():
     return re.findall(r"^\| ([^|]+?) \|", section, re.M)[1:]
 
 
-def audit(path, vocab=VOCAB, folder=None, details=False):
+def audit(path, vocab=VOCAB, folder=None, details=False, strict_review=False):
     table = read_table(vocab)
     col = table[0].index("专业方向")
     labels = {r[col].strip() for r in table[1:]}
@@ -265,7 +273,7 @@ def audit(path, vocab=VOCAB, folder=None, details=False):
     rows = {i: [v.strip() for v in r] for i, r in enumerate(data[1:], 2)}
     card_quotes = defaultdict(lambda: defaultdict(list))
     card_meta = {"verified": False, "greenlight": set(), "fast_single": set()}
-    checks = snapshot_checks(folder, rows, details, labels, card_quotes, card_meta)
+    checks = snapshot_checks(folder, rows, details, labels, card_quotes, card_meta, strict_review=strict_review)
     issues = defaultdict(list)
     indices = defaultdict(lambda: defaultdict(list))
     groups = {}
@@ -390,19 +398,45 @@ if __name__ == "__main__":
     parser.add_argument("--vocab", type=Path, default=VOCAB)
     parser.add_argument("--snapshot", type=Path)
     parser.add_argument("--details", action="store_true")
-    parser.add_argument("--gate", action="store_true", help="仅岗位或单位线索写入标签，或快照有逐项或排序未决、或含未经双盲的快速模式初判项时返回非零状态")
-    parser.add_argument("--allow-fast", action="store_true", help="配合 --gate 放行单会话快速模式（初判候选版）标签，仍阻断其余结构与依据异常")
+    parser.add_argument("--gate", action="store_true", help="缺少审计材料、仅岗位或单位线索写入标签、存在未决项或含未放行的快速模式初判项时返回非零状态")
+    parser.add_argument("--allow-fast", action="store_true", help="配合 --gate 放行单会话快速模式（初判候选版）标签，仍阻断其余结构、材料缺失与依据异常")
+    parser.add_argument("--strict-review", action="store_true", help="按最严双盲模式重放证据卡校验（拒绝任何未双盲的多方向单判绿通或快速模式项）")
     args = parser.parse_args()
     if args.snapshot and not args.snapshot.is_dir():
         parser.error("快照目录不存在")
-    result = audit(args.csv, args.vocab, args.snapshot, args.details)
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    if args.strict_review and args.allow_fast:
+        parser.error("--strict-review 与 --allow-fast 不能同时使用")
+    try:
+        result = audit(args.csv, args.vocab, args.snapshot, args.details, strict_review=args.strict_review)
+    except ValueError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        sys.exit(3 if args.gate else 2)
     index = result["快照检查"]["逐标签复核"]
-    fast_blocked = isinstance(index, dict) and not args.allow_fast and index.get("快速模式初判项")
-    if args.gate and (isinstance(index, dict) and (index["未匹配或重复项"] or index["无效索引条数"]) or
-                      fast_blocked or
-                      result["快照检查"].get("排序待裁决人数") or
-                      result["快照检查"].get("逐项未决人数") or
-                      "标签数量、重复或词表异常" in result["异常线索"] or
-                      any(result[k]["标签数"] for k in ("仅岗位依据", "仅单位线索"))):
+    gate_reasons = []
+    if args.gate:
+        if result["标签项"] > 0:
+            if not args.snapshot:
+                gate_reasons.append("缺少快照目录（--snapshot）")
+            else:
+                if not isinstance(index, dict):
+                    gate_reasons.append("缺少逐标签复核索引（label_reviews.json）")
+                if not (args.snapshot / "cards.json").is_file():
+                    gate_reasons.append("缺少本地证据卡（cards.json）")
+        if isinstance(index, dict):
+            if index["未匹配或重复项"] or index["无效索引条数"]:
+                gate_reasons.append("逐标签复核索引存在未匹配、重复或无效条数")
+            if not args.allow_fast and index.get("快速模式初判项"):
+                gate_reasons.append("包含快速模式初判项，未传 --allow-fast 禁止通过门禁")
+        if result["快照检查"].get("排序待裁决人数"):
+            gate_reasons.append("存在排序待裁决人数")
+        if result["快照检查"].get("逐项未决人数"):
+            gate_reasons.append("存在逐项未决人数")
+        if "标签数量、重复或词表异常" in result["异常线索"]:
+            gate_reasons.append("存在标签数量、重复或词表异常")
+        if any(result[k]["标签数"] for k in ("仅岗位依据", "仅单位线索")):
+            gate_reasons.append("存在仅岗位依据或仅单位线索标签")
+        if gate_reasons:
+            result["门禁阻断原因"] = gate_reasons
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    if gate_reasons:
         sys.exit(3)
