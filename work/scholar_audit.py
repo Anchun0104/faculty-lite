@@ -37,17 +37,21 @@ def normalized(text):
 
 
 def unsupported_basis(row):
-    """只匹配完整标签后的证据类型。旧表使用换行、分号或空格分隔不同标签。"""
+    """只匹配完整标签后的证据类型。兼容 V2 三段短格式与历史七段或冒号分隔格式。"""
     for tag in dict.fromkeys(row[12].split("；")):
         if not tag:
             continue
         start = r"(?:^|[\s；])" + re.escape(tag)
-        pipe = (r"｜[高中低]｜(?:当前(?:具体)?学术(?:岗位|职称)|仅职称|仅岗位|"
-                r"当前学术职称的保守推断|当前职称（官方个人页）)(?:（低置信度推断）)?｜")
+        tail = r"(?:（低置信度推断）)?(?:，[^｜\r\n；]+)?(?:｜|；|\r|\n|$)"
+        pipe = (r"｜[高中低]｜(?:推断，)?(?:当前(?:具体)?学术(?:岗位|职称)|仅职称|仅岗位|"
+                r"当前学术职称的保守推断|当前职称（官方个人页）)" + tail)
+        unit_pipe = (r"｜[高中低]｜(?:推断，)?(?:仅(?:单位|院系|系或研究中心)线索|"
+                     r"系或研究中心线索)" + tail)
         if re.search(start + pipe, row[13]) or re.search(
                 start + r"：低（职称/研究岗位标题(?:，推断)?）(?:，推断)?：", row[13]):
             yield tag, "仅岗位依据"
-        if re.search(start + r"：低（系或研究中心线索，推断）：", row[13]):
+        if re.search(start + unit_pipe, row[13]) or re.search(
+                start + r"：低（系或研究中心线索，推断）：", row[13]):
             yield tag, "仅单位线索"
 
 
@@ -80,16 +84,20 @@ def context_review(tags, tag, quote):
             yield why
 
 
-def subject_review(tags, basis):
-    """历史七段依据只读当前标签摘录。短格式只查组合，原文由 review.py 核验。"""
+def subject_review(tags, basis, card_quotes=None):
+    """历史七段依据读内嵌摘录；V2 短格式在提供本地 cards.json 时联动核查原文语境。"""
     quotes = defaultdict(list)
     for match in re.finditer(r"(?:^|[\s；])([^｜\n；\s]+)｜[高中低]｜[^｜\n]+｜([^｜\n]+)｜",basis):
         tag,quote = match.groups()
         quotes[tag].append(quote)
     for tag in tags:
-        for quote in quotes[tag] or ['']:
+        excerpts = quotes[tag] or (card_quotes.get(tag, []) if card_quotes else []) or ['']
+        seen_reasons = set()
+        for quote in excerpts:
             for why in context_review(tags,tag,quote):
-                yield tag,why
+                if why not in seen_reasons:
+                    seen_reasons.add(why)
+                    yield tag,why
 
 
 def review_tasks(semantic):
@@ -168,7 +176,7 @@ def excerpt_checks(folder, profiles, rows, details):
             "路径或哈希异常行数": len(invalid), "异常行号": sorted(invalid) if details else sorted(invalid)[:3]}
 
 
-def snapshot_checks(folder, rows, details, labels):
+def snapshot_checks(folder, rows, details, labels, card_quotes=None, card_meta=None):
     out = {}
     if folder and (folder / "cards.json").is_file():
         cards = json.loads((folder / "cards.json").read_text(encoding="utf-8-sig"))
@@ -177,19 +185,32 @@ def snapshot_checks(folder, rows, details, labels):
         out["逐项裁决"] = dict(Counter(d["result"] for c in cards.values()
                                      for d in c.get("adjudication",{}).get("items",{}).values()))
         if any("decision" in c for c in cards.values()):
-            if __name__ == "__main__":
+            if str(ROOT) not in sys.path:
                 sys.path.insert(0,str(ROOT))
             from review import classify
             if len(cards)!=len(rows):
                 raise ValueError("证据卡人数不符")
+            if card_meta is not None:
+                card_meta["verified"] = True
+            verified_quotes = 0
             for i,(key,c) in enumerate(cards.items(),2):
-                items,issues = classify(c["packet"],c["decision"],c["review"],labels,
+                items,issues = classify(c["packet"],c["decision"],c.get("review"),labels,
                                         c.get("order"),c.get("adjudication"))
+                identity_blocked = any(str(x).startswith("身份待核 ") for x in c.get("unresolved", []))
+                expected_tags = "" if ("unranked" in c or identity_blocked) else "；".join(v["label"] for v in items)
                 if (key!=c["packet"]["key"] or (issues and "unresolved" not in c)
                         or [v.strip() for v in c["row"]]!=rows[i]
-                        or ("unranked" not in c and "unresolved" not in c
-                            and "；".join(v["label"] for v in items)!=rows[i][12])):
+                        or expected_tags!=rows[i][12]):
                     raise ValueError("逐标签裁决与主表不符")
+                if card_meta is not None and c.get("review") is None and items and not issues:
+                    card_meta["greenlight"].add((i, key))
+                active_tags = set(rows[i][12].split("；")) if rows[i][12] else set()
+                for v in items:
+                    if v["label"] in active_tags:
+                        verified_quotes += 1
+                        if card_quotes is not None and v.get("quote"):
+                            card_quotes[i][v["label"]].append(v["quote"])
+            out["证据卡原文核对"] = {"匹配项": verified_quotes}
     profiles = read_snapshot(folder, "profile_records.json")
     if profiles is None and folder and (folder / "index.jsonl").is_file():
         profiles = []
@@ -238,6 +259,9 @@ def audit(path, vocab=VOCAB, folder=None, details=False):
     if len(data) < 2 or any(len(r) != 21 for r in data):
         raise ValueError("无数据或存在非 21 列记录")
     rows = {i: [v.strip() for v in r] for i, r in enumerate(data[1:], 2)}
+    card_quotes = defaultdict(lambda: defaultdict(list))
+    card_meta = {"verified": False, "greenlight": set()}
+    checks = snapshot_checks(folder, rows, details, labels, card_quotes, card_meta)
     issues = defaultdict(list)
     indices = defaultdict(lambda: defaultdict(list))
     groups = {}
@@ -268,7 +292,7 @@ def audit(path, vocab=VOCAB, folder=None, details=False):
         flag(email and (not source or "官方明确公开" not in status), "邮箱缺来源或状态不符")
         flag(not email and status.startswith("官方明确公开"), "邮箱空白但标为公开")
         tags = subject.split("；") if subject else []
-        semantic.extend((i, tag, why) for tag, why in subject_review(tags, basis))
+        semantic.extend((i, tag, why) for tag, why in subject_review(tags, basis, card_quotes.get(i)))
         for tag, kind in unsupported_basis(r):
             unsupported[kind].append((i, tag))
         counts["非空方向行"] += bool(tags)
@@ -295,7 +319,6 @@ def audit(path, vocab=VOCAB, folder=None, details=False):
                         "不同编号组": sum(len({rows[i][16] for i in g if rows[i][16]}) > 1 for g in duplicates),
                         "方向不一致组": sum(len({rows[i][12] for i in g}) > 1 for g in duplicates),
                         "行号": duplicates if details else [g[:5] for g in duplicates[:2]]}
-    checks = snapshot_checks(folder, rows, details, labels)
     reviews = read_snapshot(folder, "label_reviews.json")
     csv_sha = digest(path)
     if reviews is None:
@@ -303,6 +326,7 @@ def audit(path, vocab=VOCAB, folder=None, details=False):
     else:
         actual = Counter()
         invalid = []
+        greenlight = double_blind = 0
         for j, item in enumerate(reviews, 1):
             key = (item.get("row"), item.get("label"), item.get("level"))
             fields = ("person", "decision", "review", "evidence", "locator")
@@ -311,10 +335,24 @@ def audit(path, vocab=VOCAB, folder=None, details=False):
                     or any(not isinstance(item.get(k), str) or not item[k].strip() for k in fields)
                     or item["decision"].strip() == item["review"].strip() or key not in expected):
                 invalid.append(j)
+                continue
+            person_key = item["person"].strip()
+            review_ref = item["review"].strip()
+            is_greenlight = review_ref.startswith("tiered_greenlight#")
+            if is_greenlight and review_ref != "tiered_greenlight#" + person_key:
+                invalid.append(j)
+                continue
+            if card_meta["verified"] and is_greenlight != ((key[0], person_key) in card_meta["greenlight"]):
+                invalid.append(j)
+                continue
+            actual[key] += 1
+            if is_greenlight:
+                greenlight += 1
             else:
-                actual[key] += 1
+                double_blind += 1
         missing = sorted(k for k in expected if actual[k] != 1)
         checks["逐标签复核"] = {"唯一匹配项": sum(n == 1 for n in actual.values()),
+                              "双盲复核项": double_blind, "绿通单判审计项": greenlight,
                               "未匹配或重复项": counts["标签项"] - sum(n == 1 for n in actual.values()),
                               "缺口样例": missing if details else missing[:3],
                               "无效索引条数": len(invalid), "无效索引序号": invalid if details else invalid[:3]}

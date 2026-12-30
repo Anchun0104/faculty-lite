@@ -1,10 +1,14 @@
 """Faculty Lite 2.0. Read reviewed public HTML links or replay local snapshots."""
 import argparse
+import codecs
 import hashlib
 import json
 import re
+import threading
 import time
-from collections import Counter
+import zlib
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
@@ -88,35 +92,234 @@ PEOPLE_HEADING = re.compile(r'\b(?:faculty|staff|emerit\w*|academic personnel)\b
 JOB_TEXT = re.compile(r'\b(?:professor|lecturer|instructor|director|coordinator|researcher|research fellow|emerit\w*|chair|dean)\b',re.I)
 
 
-def content(node, evidence=False):
-    return clean(content_raw(node,evidence))
+EMAIL_RE = re.compile(r'\b[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}\b')
+ASSET_EMAIL_TLD = {
+    'png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'ico', 'bmp', 'tiff',
+    'css', 'js', 'mjs', 'map', 'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx',
+    'zip', 'gz', 'tar', 'mp3', 'mp4', 'wav', 'avi', 'mov', 'woff', 'woff2', 'ttf', 'eot',
+}
+OBFUSCATED_EMAIL_RE = re.compile(
+    r'\b([A-Za-z0-9._%+-]+)'
+    r'(\s*(?:@|[\[\(\{]\s*(?:at|@)\s*[\]\)\}])\s*)'
+    r'((?:[A-Za-z0-9-]+(?:\.|\s*[\[\(\{]\s*(?:dot|\.)\s*[\]\)\}]\s*))+[A-Za-z]{2,})\b',
+    re.I,
+)
+CONTACT_UNRELATED = re.compile(r'^(?:courses?|teaching|team|colleagues?|related|recommended|news)(?:\s|:|$)', re.I)
+ATTR_RE = re.compile(r'\[([a-zA-Z0-9_:-]+)(?:([~|^$*]?=)(?:"([^"]*)"|\'([^\']*)\'|([^\]]*)))?\]')
 
 
-def content_raw(node, evidence=False):
+def content(node, evidence=False, exclude_pattern=UNRELATED):
+    return clean(content_raw(node, evidence, exclude_pattern))
+
+
+def content_raw(node, evidence=False, exclude_pattern=UNRELATED):
     parts = [node.text or '']
     excluded = 7
     for child in node:
         if evidence and child.tag in HEADINGS:
             rank = int(child.tag[1])
             if rank<=excluded:
-                excluded = rank if UNRELATED.match(content(child)) else 7
+                excluded = rank if exclude_pattern.match(content(child)) else 7
         if excluded<7:
             continue
-        value = content_raw(child,evidence)
-        spaced = child.tag in BLOCK_TAGS or child.get('href','').lower().startswith('mailto:')
+        value = content_raw(child, evidence, exclude_pattern)
+        title_span = node.tag in HEADINGS and bool(
+            re.search(r'(?:^|[-_])(?:title|prefix|salutation|honorific|role)(?:$|[-_])', child.get('class', ''), re.I)
+        )
+        spaced = child.tag in BLOCK_TAGS or child.get('href','').lower().startswith('mailto:') or title_span
         parts.append(f' {value} ' if spaced else value)
         parts.append(child.tail or '')
     return ''.join(parts)
 
 
-def matches(node, selector):
-    if ',' in selector:
-        return any(matches(node,s.strip()) for s in selector.split(',') if s.strip())
-    if '#' in selector:
-        tag, _, ident = selector.partition('#')
-        return (not tag or node.tag==tag) and node.get('id')==ident
-    tag, _, cls = selector.partition('.')
-    return (not tag or node.tag == tag) and (not cls or cls in node.get('class','').split())
+def is_valid_email(addr):
+    if not addr or not EMAIL_RE.fullmatch(addr):
+        return False
+    return addr.rsplit('.', 1)[-1].casefold() not in ASSET_EMAIL_TLD
+
+
+def decode_cfemail(encoded):
+    try:
+        raw = bytes.fromhex(encoded.strip())
+        if len(raw) > 2:
+            addr = bytes(b ^ raw[0] for b in raw[1:]).decode('utf-8')
+            if is_valid_email(addr):
+                return addr
+    except ValueError:
+        pass
+    return ''
+
+
+def text_emails(value):
+    found = [m for m in EMAIL_RE.findall(value or '') if is_valid_email(m)]
+    for local, at_tok, domain_part in OBFUSCATED_EMAIL_RE.findall(value or ''):
+        if any(ch in at_tok + domain_part for ch in '([{'):
+            domain = re.sub(r'\s*[\[\(\{]\s*(?:dot|\.)\s*[\]\)\}]\s*', '.', domain_part, flags=re.I)
+            candidate = f'{local}@{domain}'
+            if is_valid_email(candidate):
+                found.append(candidate)
+    return found
+
+
+def unique_emails(items):
+    seen = {}
+    for addr in items:
+        cleaned = re.sub(r'^mailto:\s*', '', (addr or '').strip(), flags=re.I).split('?')[0].strip().rstrip('.,;:')
+        if is_valid_email(cleaned):
+            seen.setdefault(cleaned.casefold(), cleaned)
+    return list(seen.values())
+
+
+def node_emails(node, scoped=False):
+    explicit = []
+    for elem in node.iter():
+        href = elem.get('href', '')
+        if elem.tag == 'a' and href.lower().startswith('mailto:'):
+            explicit.append(href[7:].split('?')[0])
+        if elem.get('data-cfemail'):
+            decoded = decode_cfemail(elem.get('data-cfemail', ''))
+            if decoded:
+                explicit.append(decoded)
+    explicit = unique_emails(explicit)
+    if scoped and explicit:
+        return explicit
+    scan_text = content(node, evidence=scoped, exclude_pattern=CONTACT_UNRELATED)
+    return unique_emails([*explicit, *text_emails(scan_text)])
+
+
+def _split_selector_union(selector):
+    parts, buf = [], []
+    depth, quote = 0, None
+    for ch in selector:
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+        elif ch in ('"', "'") and depth > 0:
+            quote = ch
+            buf.append(ch)
+        elif ch == '[':
+            depth += 1
+            buf.append(ch)
+        elif ch == ']' and depth > 0:
+            depth -= 1
+            buf.append(ch)
+        elif ch == ',' and depth == 0:
+            part = ''.join(buf).strip()
+            if part:
+                parts.append(part)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = ''.join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _split_selector_steps(selector):
+    steps, buf = [], []
+    depth, quote = 0, None
+    for ch in selector.strip():
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+        elif ch in ('"', "'") and depth > 0:
+            quote = ch
+            buf.append(ch)
+        elif ch == '[':
+            depth += 1
+            buf.append(ch)
+        elif ch == ']' and depth > 0:
+            depth -= 1
+            buf.append(ch)
+        elif depth == 0 and ch == '>':
+            if buf:
+                steps.append(''.join(buf))
+                buf = []
+            steps.append('>')
+        elif depth == 0 and ch.isspace():
+            if buf:
+                steps.append(''.join(buf))
+                buf = []
+        else:
+            buf.append(ch)
+    if depth != 0 or quote is not None:
+        return []
+    if buf:
+        steps.append(''.join(buf))
+    return steps
+
+
+def match_simple(node, selector):
+    for m in ATTR_RE.finditer(selector):
+        attr, op, dq, sq, raw = m.groups()
+        val = dq if dq is not None else (sq if sq is not None else (raw or ''))
+        actual = node.get(attr)
+        if actual is None:
+            return False
+        if op == '=' and actual != val:
+            return False
+        if op == '^=' and not actual.startswith(val):
+            return False
+        if op == '$=' and not actual.endswith(val):
+            return False
+        if op == '*=' and val not in actual:
+            return False
+        if op == '~=' and val not in actual.split():
+            return False
+        if op == '|=' and actual != val and not actual.startswith(val + '-'):
+            return False
+    rest = ATTR_RE.sub('', selector).strip()
+    if not rest:
+        return bool(ATTR_RE.search(selector))
+    classes = set(node.get('class', '').split())
+    tokens = re.findall(r'[#.]?[a-zA-Z0-9_*-]+', rest)
+    if ''.join(tokens) != rest:
+        return False
+    for tok in tokens:
+        if tok.startswith('#'):
+            if node.get('id') != tok[1:]:
+                return False
+        elif tok.startswith('.'):
+            if tok[1:] not in classes:
+                return False
+        elif tok != '*' and node.tag != tok:
+            return False
+    return True
+
+
+def matches(node, selector, parents=None):
+    if not selector:
+        return False
+    union = _split_selector_union(selector)
+    if len(union) > 1:
+        return any(matches(node, s, parents) for s in union)
+    steps = _split_selector_steps(union[0] if union else '')
+    if not steps or not match_simple(node, steps[-1]):
+        return False
+    if len(steps) == 1:
+        return True
+    if parents is None:
+        return False
+    cur = node
+    idx = len(steps) - 2
+    while idx >= 0:
+        if steps[idx] == '>':
+            idx -= 1
+            if idx < 0 or cur not in parents or not match_simple(parents[cur], steps[idx]):
+                return False
+            cur = parents[cur]
+        else:
+            anc = parents.get(cur)
+            while anc is not None and not match_simple(anc, steps[idx]):
+                anc = parents.get(anc)
+            if anc is None:
+                return False
+            cur = anc
+        idx -= 1
+    return True
 
 
 def ignored(node):
@@ -126,6 +329,24 @@ def ignored(node):
             or re.search(r'\bbreadcrumbs?\b',' '.join(node.get(k,'') for k in ('class','id','aria-label')),re.I)
             or any(re.fullmatch(r'(?:related|recommend(?:ed|ations)?|team|colleagues|courses)(?:[-_](?:people|content|list|members|section|profiles))*', c, re.I)
                    for c in node.get('class','').split()))
+
+
+def prune_ignored(parent):
+    i = 0
+    while i < len(parent):
+        node = parent[i]
+        if ignored(node):
+            sep = ' ' if node.tag in BLOCK_TAGS else ''
+            tail = (sep + node.tail) if node.tail else sep
+            if tail:
+                if i > 0:
+                    parent[i - 1].tail = (parent[i - 1].tail or '') + tail
+                else:
+                    parent.text = (parent.text or '') + tail
+            parent.remove(node)
+        else:
+            prune_ignored(node)
+            i += 1
 
 
 def sections(node, active=False):
@@ -290,21 +511,15 @@ def extract(body, base, pattern, template=None, detail=False, source_format='htm
     structured = [body] if source_format == 'json' else [
         x.text or '' for x in page.root.iter('script') if x.get('type') == 'application/ld+json']
     pagination = list(dict.fromkeys(next_links(page.root,base)))
-    for parent in page.root.iter():
-        for node in list(parent):
-            if ignored(node):
-                tail = node.tail
-                node.clear()
-                node.tail = tail
-    links, mail, people, text = {}, [], [], []
+    prune_ignored(page.root)
+    links, people, text = {}, [], []
+    mail = node_emails(page.root, scoped=False)
     candidates = []
     parents = {child:parent for parent in page.root.iter() for child in parent}
     table_fields = {}
     for node in page.root.iter():
         href = node.get('href','')
-        if node.tag == 'a' and href.lower().startswith('mailto:'):
-            mail.append(href[7:].split('?')[0])
-        elif node.tag == 'a':
+        if node.tag == 'a' and not href.lower().startswith('mailto:'):
             url = link(base, href)
             if url and pattern.search(urlsplit(url).path):
                 labels = links.setdefault(url, [])
@@ -318,16 +533,16 @@ def extract(body, base, pattern, template=None, detail=False, source_format='htm
             if value:
                 text.append(value)
         if template:
-            if not matches(node, template[0]):
+            if not matches(node, template[0], parents):
                 continue
             name_sel, title_sel = template[1:]
         elif node.tag == 'tr':
             if not list(node.iter('td')):
                 continue
             name_sel, title_sel = '.link-name', '.type'
-        elif matches(node,'.card-body'):
-            name_sel, title_sel = ('.fn' if any(matches(x,'.fn') for x in node.iter()) else '.card-title'), '.title'
-        elif matches(node,'.media-body'):
+        elif matches(node,'.card-body', parents):
+            name_sel, title_sel = ('.fn' if any(matches(x,'.fn', parents) for x in node.iter()) else '.card-title'), '.title'
+        elif matches(node,'.media-body', parents):
             name_sel, title_sel = '.media-heading', 'p'
         else:
             continue
@@ -349,7 +564,8 @@ def extract(body, base, pattern, template=None, detail=False, source_format='htm
     scopes = {n for n, _, _ in candidates}
     for node, name_sel, title_sel in candidates:
         original = node
-        if template and node.tag in HEADINGS and matches(node,name_sel):
+        local_parents = parents
+        if template and node.tag in HEADINGS and matches(node,name_sel,parents):
             siblings = list(parents[node])
             boundary = int(node.tag[1])
             group = Element('section')
@@ -359,8 +575,9 @@ def extract(body, base, pattern, template=None, detail=False, source_format='htm
                     break
                 group.append(sibling)
             node = group
-        names = [x for x in node.iter() if matches(x, name_sel)]
-        titles = [x for x in node.iter() if matches(x, title_sel)]
+            local_parents = {**parents, **{c: group for c in group}}
+        names = [x for x in node.iter() if matches(x, name_sel, local_parents)]
+        titles = [x for x in node.iter() if matches(x, title_sel, local_parents)]
         if not template and node.tag == 'tr' and not names:
             table = parents[node]
             while table in parents and table.tag!='table':
@@ -381,12 +598,24 @@ def extract(body, base, pattern, template=None, detail=False, source_format='htm
             title = ' / '.join(dict.fromkeys(v for t in titles
                                 if (v := clean(t.text or '') if t.tag=='p' and t.find('small') is not None else content(t))))
         urls = {link(base,a.get('href','')) for n in names for a in n.iter('a')} - {''}
-        contacts = [a.get('href')[7:].split('?')[0] for a in node.iter('a')
-                    if a.get('href','').lower().startswith('mailto:')]
-        contact_conflict = len(set(contacts))>1
+        scoped = [x for x in node.iter() if matches(x,body_selector,local_parents)] if body_selector else [node]
+        contacts = node_emails(node, scoped=True)
+        if len(contacts) > 1 and detail and body_selector and scoped:
+            scoped_contacts = unique_emails(addr for s in scoped for addr in node_emails(s, scoped=True))
+            if len(scoped_contacts) == 1:
+                contacts = scoped_contacts
+        if len(contacts) > 1 and detail and base:
+            b_host = (urlsplit(base).hostname or '').casefold().removeprefix('www.')
+            org_contacts = [
+                c for c in contacts
+                if (eh := c.rsplit('@', 1)[-1].casefold()) and b_host
+                and (eh == b_host or b_host.endswith('.' + eh) or eh.endswith('.' + b_host))
+            ]
+            if len(org_contacts) == 1:
+                contacts = org_contacts
+        contact_conflict = len(contacts)>1
         ambiguous = (not name or len(names)!=1 or len(urls)>1 or (contact_conflict and not (detail and body_selector))
                      or any(child is not original and child in scopes for child in node.iter()))
-        scoped = [x for x in node.iter() if matches(x,body_selector)] if body_selector else [node]
         passages = []
         for scope in scoped:
             _, extracts = sections(scope, bool(body_selector))
@@ -411,17 +640,113 @@ def extract(body, base, pattern, template=None, detail=False, source_format='htm
                     raise
                 continue
             for p in structured_people(data):
-                fields = {k: v for k,v in p.items() if isinstance(v,str)}
-                name = clean(fields.get('name',''))
-                title = clean(fields.get('jobTitle',''))
-                description = clean(fields.get('description',''))
+                name = clean(p['name']) if isinstance(p.get('name'), str) else ''
+                raw_jobs = [p['jobTitle']] if isinstance(p.get('jobTitle'), str) else (
+                    [v for v in p.get('jobTitle', []) if isinstance(v, str)] if isinstance(p.get('jobTitle'), list) else [])
+                title = ' / '.join(dict.fromkeys(clean(v) for v in raw_jobs if clean(v)))
+                description = clean(p['description']) if isinstance(p.get('description'), str) else ''
+                raw_emails = [p['email']] if isinstance(p.get('email'), str) else (
+                    [v for v in p.get('email', []) if isinstance(v, str)] if isinstance(p.get('email'), list) else [])
+                p_emails = unique_emails([*raw_emails, *text_emails(description)])
+                mail = unique_emails([*mail, *p_emails])
+                email_conflict = len(p_emails) > 1
+                raw_url = p['url'] if isinstance(p.get('url'), str) else ''
                 people.append(dict(block=len(people),name=name,title=title,
-                                   url=link(base,fields.get('url','')),mailto=[],
+                                   url=link(base,raw_url),mailto=[] if email_conflict or not name else p_emails,
                                    text=clean(f'{name} {title} {description}'),
                                    passages=[description] if name and description else [],
-                                   state='候选' if name else '边界待核'))
-    return dict(links=links, text=text, mailto=list(dict.fromkeys(mail)), people=people,
+                                   state='候选' if name and not email_conflict else '边界待核',
+                                   reason='多个邮箱待核' if email_conflict else ('' if name else '姓名、链接或人员边界待核')))
+    return dict(links=links, text=text, mailto=unique_emails(mail), people=people,
                 pagination=pagination,suggested_templates=suggestions)
+
+
+META_CHARSET_RE = re.compile(
+    rb'<meta\b[^>]*?\bcharset\s*=\s*["\']?\s*([A-Za-z0-9._-]+)|'
+    rb'<\?xml\b[^>]*?\bencoding\s*=\s*["\']([A-Za-z0-9._-]+)["\']',
+    re.I,
+)
+ENCODING_ALIASES = {
+    'gb2312': 'gb18030',
+    'gbk': 'gb18030',
+    'gb_2312': 'gb18030',
+    'gb_2312-80': 'gb18030',
+    'iso-8859-1': 'cp1252',
+    'iso8859-1': 'cp1252',
+    'latin1': 'cp1252',
+    'latin-1': 'cp1252',
+}
+
+
+def normalize_encoding(name):
+    if not name:
+        return None
+    mapped = ENCODING_ALIASES.get(name.strip().lower(), name.strip())
+    try:
+        codecs.lookup(mapped)
+        return mapped
+    except LookupError:
+        return None
+
+
+def sniff_encoding(raw, header_charset=None, default_encoding='utf-8-sig',
+                   explicit_override=None, source_format='html'):
+    if explicit_override:
+        return explicit_override
+    if raw.startswith(b'\xef\xbb\xbf'):
+        return 'utf-8-sig'
+    if raw.startswith((b'\xff\xfe', b'\xfe\xff')):
+        return 'utf-16'
+    candidates = []
+    if header_charset:
+        norm = normalize_encoding(header_charset)
+        if norm:
+            candidates.append(norm)
+    if source_format == 'html':
+        for m in META_CHARSET_RE.finditer(raw[:8192]):
+            raw_name = (m.group(1) or m.group(2)).decode('ascii', 'ignore')
+            norm = normalize_encoding(raw_name)
+            if norm and norm not in candidates:
+                candidates.append(norm)
+    if default_encoding and default_encoding not in candidates:
+        candidates.append(default_encoding)
+    for enc in candidates:
+        try:
+            raw.decode(enc)
+            return enc
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return candidates[0] if candidates else default_encoding
+
+
+def decompress_body(raw, content_encoding, limit=16_000_000):
+    ce = (content_encoding or '').strip().lower()
+    if not ce or ce == 'identity':
+        return raw
+    if 'gzip' in ce:
+        dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        out = dec.decompress(raw, limit + 1)
+        if len(out) > limit or dec.unconsumed_tail:
+            raise ValueError('over 16 MB')
+        tail = dec.flush()
+        if len(out) + len(tail) > limit:
+            raise ValueError('over 16 MB')
+        return out + tail
+    if 'deflate' in ce:
+        for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
+            try:
+                dec = zlib.decompressobj(wbits)
+                out = dec.decompress(raw, limit + 1)
+                if len(out) > limit or dec.unconsumed_tail:
+                    raise ValueError('over 16 MB')
+                tail = dec.flush()
+                if len(out) + len(tail) > limit:
+                    raise ValueError('over 16 MB')
+                return out + tail
+            except zlib.error:
+                continue
+        raise ValueError('invalid deflate stream')
+    return raw
 
 
 class ReviewRedirect(HTTPRedirectHandler):
@@ -446,14 +771,20 @@ def save(path, data):
 
 
 class RequestHistory:
-    def __init__(self, index=None):
+    def __init__(self, index=None, max_host_403=3):
         self.entries, self.files, self.cache, self.pauses, self.seen = {}, {}, {}, {}, {}
         self.attempts = Counter()
         self.last = 0
+        self.host_last = {}
+        self.host_ok = Counter()
+        self.host_forbidden = Counter()
+        self.blocked_urls = set()
+        self.max_host_403 = max(1, int(max_host_403))
         if index is not None and index.is_file():
             with index.open(encoding='utf-8-sig') as log:
                 for line in log:
-                    self.add(json.loads(line))
+                    if line.strip():
+                        self.add(json.loads(line))
 
     def add(self, entry):
         url = entry['url']
@@ -462,15 +793,27 @@ class RequestHistory:
         host = urlsplit(url).hostname
         if entry.get('requested'):
             self.attempts[url] += 1
-            self.last = max(self.last,entry.get('request_finished',0))
+            finished = entry.get('request_finished', 0)
+            self.last = max(self.last, finished)
+            self.host_last[host] = max(self.host_last.get(host, 0), finished)
         if entry.get('state')!='未请求' or url not in self.entries:
             self.entries[url]=entry
         if entry.get('file'):
             self.files[entry['file']]=entry
         if entry.get('until') is not None:
             self.pauses[host]=max(self.pauses.get(host,0),entry['until'])
-        if entry.get('status') in (401,403) or entry.get('restriction'):
+        status = entry.get('status')
+        if entry.get('restriction'):
+            self.blocked_urls.add(url)
             self.pauses[host]=float('inf')
+        elif status == 200:
+            self.host_ok[host] += 1
+            self.host_forbidden[host] = 0
+        elif status in (401, 403):
+            self.blocked_urls.add(url)
+            self.host_forbidden[host] += 1
+            if self.host_ok[host] == 0 or self.host_forbidden[host] >= self.max_host_403:
+                self.pauses[host]=float('inf')
         if entry.get('input') and entry.get('sha256'):
             self.cache[url]=entry
         if entry.get('page_signature') and entry.get('state')!='疑似重复分页':
@@ -482,7 +825,8 @@ class RequestHistory:
         until = self.pauses.get(urlsplit(url).hostname,0)
         if self.attempts[url]>=3 or meta.get('reason')=='已达三次请求上限':
             return '已达三次请求上限'
-        if (until==float('inf') or meta.get('reason') in ('访问受限','等待或访问限制')
+        if (until==float('inf') or url in self.blocked_urls
+                or meta.get('reason') in ('访问受限','等待或访问限制')
                 or meta.get('state')=='访问受限' and status is None and not until):
             return '访问受限'
         if meta.get('state')=='重定向待核' or status is not None and 300<=status<400:
@@ -504,27 +848,37 @@ def run(args, urls, history=None):
     folder.mkdir(parents=True, exist_ok=True)
     index = folder/'index.jsonl'
     if history is None:
-        history = RequestHistory(index)
+        history = RequestHistory(index, max_host_403=getattr(args, 'max_host_403', 3))
     counts = Counter()
     opener = build_opener(ReviewRedirect)
-    last = 0
+    host_mono = {}
+    state_lock = threading.Lock()
     parser_hash = sha(Path(__file__).read_bytes())
     source_format = getattr(args,'source_format','html')
-    for url in urls:
+    delay = getattr(args,'delay',1)
+    override = getattr(args,'encoding_override',None)
+    body_selector = getattr(args,'body_selector',None)
+
+    def process_one(url):
         start = time.perf_counter()
         meta = dict(url=url,final_url=url,status=None,fetched_at=None,requested=False)
         try:
             if not link('',url):
                 raise ValueError('invalid public URL')
-            old = history.cache.get(url,{})
+            host = urlsplit(url).hostname
+            with state_lock:
+                old = history.cache.get(url,{})
             if args.html:
                 raw = args.html.read_bytes()
                 key = sha(raw)
                 date = getattr(args,'fetched_at',None)
-                meta.update(original=str(args.html),encoding=args.encoding,
+                enc = (sniff_encoding(raw, default_encoding=args.encoding, explicit_override=override,
+                                      source_format=source_format)
+                       if override is None and args.encoding == 'utf-8-sig' else args.encoding)
+                meta.update(original=str(args.html),encoding=enc,
                             fetched_at=date,source_format=source_format)
                 if (old.get('sha256')==key and old.get('fetched_at')==date
-                        and old.get('encoding')==args.encoding
+                        and old.get('encoding')==enc
                         and old.get('source_format','html')==source_format):
                     meta['cached']=True
                     path = (folder/old['input']).resolve()
@@ -538,22 +892,29 @@ def run(args, urls, history=None):
                 key = sha(raw)
                 if key!=old['sha256']:
                     raise ValueError('cache checksum mismatch')
-                override = getattr(args,'encoding_override',None)
                 meta.update(status=old['status'],final_url=old['final_url'],fetched_at=old['fetched_at'],
                             encoding=override if override is not None else old.get('encoding',args.encoding),cached=True,
                             source_format=old.get('source_format','html'))
             else:
-                access = history.access(url,getattr(args,'retry_failed',False),args.offline)
+                with state_lock:
+                    access = history.access(url,getattr(args,'retry_failed',False),args.offline)
+                    host_last = history.host_last.get(host, 0)
                 if access not in ('可以继续访问','可重试失败'):
                     meta.update(state='未请求',reason=access)
-                    continue
-                delay = getattr(args,'delay',1)
-                time.sleep(max(0,last+delay-time.monotonic(),history.last+delay-time.time()))
+                    return
+                wait = max(0, host_mono.get(host, 0) + delay - time.monotonic(), host_last + delay - time.time())
+                if wait > 0:
+                    time.sleep(wait)
                 meta.update(requested=True,attempted_at=datetime.now(timezone.utc).isoformat())
                 try:
-                    with opener.open(Request(url,headers={'User-Agent':'Faculty-Lite/2.0'}),timeout=25) as res:
-                        meta.update(status=res.status,final_url=res.url,fetched_at=datetime.now(timezone.utc).isoformat(),
-                                    encoding=res.headers.get_content_charset() or args.encoding)
+                    req = Request(url, headers={
+                        'User-Agent': 'Faculty-Lite/2.0',
+                        'Accept-Encoding': 'gzip, deflate',
+                    })
+                    with opener.open(req, timeout=25) as res:
+                        header_charset = res.headers.get_content_charset()
+                        content_encoding = res.headers.get('Content-Encoding', '')
+                        meta.update(status=res.status,final_url=res.url,fetched_at=datetime.now(timezone.utc).isoformat())
                         media=res.headers.get_content_type()
                         if res.status!=200 or media not in ('text/html','application/xhtml+xml','application/json','application/ld+json'):
                             raise ValueError('check response type or partial body')
@@ -561,16 +922,21 @@ def run(args, urls, history=None):
                         raw=res.read(16_000_001)
                         if len(raw)>16_000_000:
                             raise ValueError('over 16 MB')
+                        raw = decompress_body(raw, content_encoding, 16_000_000)
+                        meta['encoding'] = sniff_encoding(
+                            raw, header_charset=header_charset, default_encoding=args.encoding,
+                            explicit_override=override, source_format=meta['source_format'],
+                        )
                 finally:
-                    last=time.monotonic()
+                    host_mono[host] = time.monotonic()
                     meta['request_finished']=time.time()
                 key = sha(raw)
             meta.update(sha256=key,input=old['input'] if meta.get('cached')
                         else key+('.json.raw' if meta['source_format']=='json' else '.html'))
             if not meta.get('cached'):
-                save(folder/meta['input'],raw)
+                with state_lock:
+                    save(folder/meta['input'],raw)
             parse=time.perf_counter()
-            body_selector = getattr(args,'body_selector',None)
             config = parser_hash + repr((args.template,args.match.pattern,args.match.flags,args.detail,body_selector,
                                          meta['encoding'],meta['source_format']))
             meta['parser'] = config
@@ -598,8 +964,6 @@ def run(args, urls, history=None):
             meta['pending']=sum(p['state']!='候选' for p in result['people'])
             if meta['pending']:
                 meta['state']='边界待核'
-            counts['人员块']+=meta['people']
-            counts['待核块']+=meta['pending']
             if args.detail and result['people'] and not meta['pending'] and not any(p['passages'] for p in result['people']):
                 meta.update(state='待检查正文',reason='人员已定位，未提取到相关段落')
                 if body_selector and not any(p['text'] for p in result['people']):
@@ -608,8 +972,9 @@ def run(args, urls, history=None):
                 ordered=[(p['name'],p['title'],p['url']) for p in result['people']]
                 signature=sha(json.dumps(ordered,ensure_ascii=False).encode())
                 meta['page_signature']=signature
-                if signature in history.seen and history.seen[signature]!=url:
-                    meta.update(state='疑似重复分页',previous=history.seen[signature])
+                with state_lock:
+                    if signature in history.seen and history.seen[signature]!=url:
+                        meta.update(state='疑似重复分页',previous=history.seen[signature])
             stable = {k:meta[k] for k in ('url','final_url','input','sha256','encoding','template','fetched_at',
                                          'status','detail','source_format','body_selector')}
             if meta.get('reused'):
@@ -617,30 +982,55 @@ def run(args, urls, history=None):
             else:
                 data=json.dumps({**stable,**result},ensure_ascii=False).encode()
                 meta['file']=sha(data)+'.json'
-                save(folder/meta['file'],data)
+                with state_lock:
+                    save(folder/meta['file'],data)
         except HTTPError as e:
             meta.update(status=e.code,error=str(e),state='请求失败',fetched_at=datetime.now(timezone.utc).isoformat())
             if 300<=e.code<400:
                 meta['state']='重定向待核'
             if e.headers.get('Location'):
                 meta['redirect']=link(url,e.headers['Location'])
-            if e.code in (401,403,429,503) or e.headers.get('Retry-After'):
+            if e.code in (429,503) or e.headers.get('Retry-After'):
                 meta['until']=pause_until(e.headers.get('Retry-After',''),time.time())
-                if e.code in (401,403):
-                    meta['state']='访问受限'
+            if e.code in (401,403):
+                meta['state']='访问受限'
             e.close()
-        except (OSError,ValueError,LookupError,HTTPException,KeyError,RecursionError) as exc:
+        except (OSError,ValueError,LookupError,HTTPException,KeyError,RecursionError,zlib.error) as exc:
             state = '解析失败' if 'input' in meta else '响应异常' if meta['status'] else (
                 '请求失败' if meta['requested'] else '材料异常')
             meta.update(state=state,error=str(exc))
         finally:
             meta['ms']=round((time.perf_counter()-start)*1000,3)
-            counts[meta.get('state','中断')]+=1
-            counts['请求']+=meta['requested']
-            counts['缓存']+=int(meta.get('cached',False))
-            with index.open('a',encoding='utf8') as log:
-                log.write(json.dumps(meta,ensure_ascii=False)+'\n')
-            history.add(meta)
+            with state_lock:
+                if 'people' in meta:
+                    counts['人员块']+=meta['people']
+                    counts['待核块']+=meta.get('pending', 0)
+                counts[meta.get('state','中断')]+=1
+                counts['请求']+=meta['requested']
+                counts['缓存']+=int(meta.get('cached',False))
+                with index.open('a',encoding='utf8') as log:
+                    log.write(json.dumps(meta,ensure_ascii=False)+'\n')
+                history.add(meta)
+
+    workers = max(1, int(getattr(args, 'workers', 1)))
+    if workers > 1 and not args.html and len(urls) > 1:
+        by_host = defaultdict(list)
+        for url in urls:
+            by_host[urlsplit(url).hostname or ''].append(url)
+        if len(by_host) > 1:
+            def process_host(queue):
+                for u in queue:
+                    process_one(u)
+            with ThreadPoolExecutor(max_workers=min(workers, len(by_host))) as pool:
+                futures = [pool.submit(process_host, queue) for queue in by_host.values()]
+                for fut in futures:
+                    fut.result()
+        else:
+            for url in urls:
+                process_one(url)
+    else:
+        for url in urls:
+            process_one(url)
     print(json.dumps(counts,ensure_ascii=False))
     return int(counts['已提取']!=len(urls))
 
@@ -658,6 +1048,8 @@ def main():
     parser.add_argument('--detail',action='store_true')
     parser.add_argument('--retry-failed',action='store_true')
     parser.add_argument('--delay',type=float,default=1)
+    parser.add_argument('--workers',type=int,default=1,help='跨不同域名并发抓取线程数（同域名始终串行限速）')
+    parser.add_argument('--max-host-403',type=int,default=3,help='已正常响应过的域名连续 401/403 达到该次数才熔断整站')
     parser.add_argument('--template',nargs=3,metavar=('BLOCK','NAME','TITLE'))
     parser.add_argument('--body',dest='body_selector')
     parser.add_argument('--match',type=re.compile,default=re.compile(''))
@@ -670,6 +1062,10 @@ def main():
         parser.error('--html requires one URL')
     if not 1<=args.delay<float('inf'):
         parser.error('--delay must be at least one second')
+    if not 1<=args.workers<=8:
+        parser.error('--workers must be between 1 and 8')
+    if args.max_host_403 < 1:
+        parser.error('--max-host-403 must be at least 1')
     if args.fetched_at:
         if not args.html or not args.fetched_at.tzinfo:
             parser.error('--fetched-at requires local input and timezone')

@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from collect import RequestHistory, link, run, sha
-from review import load, require, write
+from review import load, matches_person_name, require, write
 
 
 RESULTS = {'充分','不足','低置信','冲突','身份待核','不可用'}
@@ -93,6 +93,7 @@ def plan_from_roster(folder, roster, history):
         if not reason:
             continue
         sources = {}
+        known_urls = set()
         candidates = suggestions[key] = []
         for source in person['sources']:
             file = source['file']
@@ -105,19 +106,21 @@ def plan_from_roster(folder, roster, history):
             block = source['block']
             require(type(block) is int and 0<=block<len(page['people']),'人员块越界')
             row = page['people'][block]
-            require(row['name']==person['name'] and row['state']=='候选','本人归属待核')
+            require(matches_person_name(person, source, row['name']) and row['state']=='候选','本人归属待核')
             meta = history.files[file]
             url = meta['url']
+            final_url = meta.get('final_url') or url
             require(page['url']==url and page['sha256']==meta['sha256'],'解析快照与索引不符')
-            sources[url] = dict(url=url,tier=1,channel='既有快照',match=source['match'])
-            if row['url'] and row['url']!=url:
+            known_urls.update((url, final_url))
+            sources[final_url] = dict(url=final_url,tier=1,channel='既有快照',match=source['match'])
+            if row['url'] and row['url'] not in (url, final_url):
                 candidates.append(row['url'])
-        suggestions[key] = list(dict.fromkeys(url for url in candidates if url not in sources))
+        suggestions[key] = list(dict.fromkeys(u for u in candidates if u not in known_urls))
         plan[key] = dict(reason=reason,sources=list(sources.values()))
     return plan,suggestions
 
 
-def fetch_rounds(folder, plan, history, delay):
+def fetch_rounds(folder, plan, history, delay, workers=1):
     attempted=set()
     while True:
         rows,pending=next_sources(plan,history,attempted)
@@ -129,7 +132,8 @@ def fetch_rounds(folder, plan, history, delay):
         for (template,body,detail),urls in groups.items():
             run(SimpleNamespace(out=folder,html=None,encoding='utf-8-sig',match=re.compile(''),
                                 template=list(template) if template else None,body_selector=body,
-                                detail=detail,offline=False,delay=delay),urls,history)
+                                detail=detail,offline=False,delay=delay,workers=workers,
+                                max_host_403=history.max_host_403),urls,history)
             attempted.update(urls)
     return next_sources(plan,history)
 
@@ -142,18 +146,24 @@ if __name__=='__main__':
     parser.add_argument('--roster',action='store_true',help='从名册与已核准人员块生成补查方案及待核入口')
     parser.add_argument('--fetch',action='store_true',help='仅请求方案中已核查许可的下一来源')
     parser.add_argument('--delay',type=float,default=1)
+    parser.add_argument('--workers',type=int,default=1,help='跨不同域名并发抓取线程数（同域名始终串行限速）')
+    parser.add_argument('--max-host-403',type=int,default=3,help='已正常响应过的域名连续 401/403 达到该次数才熔断整站')
     args=parser.parse_args()
     if not 1<=args.delay<float('inf'):
         parser.error('--delay must be at least one second')
+    if not 1<=args.workers<=8:
+        parser.error('--workers must be between 1 and 8')
+    if args.max_host_403 < 1:
+        parser.error('--max-host-403 must be at least 1')
     if args.report.exists():
         parser.error('请使用新的报告文件')
     if args.roster and args.fetch:
         parser.error('名册发现的入口须先核准')
-    history=RequestHistory(args.folder/'index.jsonl')
+    history=RequestHistory(args.folder/'index.jsonl',max_host_403=args.max_host_403)
     plan=load(args.plan)
     if args.roster:
         plan,candidates=plan_from_roster(args.folder,plan,history)
         write(args.report,dict(plan=plan,candidates=candidates))
         raise SystemExit(0)
-    rows,pending=fetch_rounds(args.folder,plan,history,args.delay) if args.fetch else next_sources(plan,history)
+    rows,pending=fetch_rounds(args.folder,plan,history,args.delay,args.workers) if args.fetch else next_sources(plan,history)
     write(args.report,dict(people=rows,next_urls=list(pending)))

@@ -1,6 +1,7 @@
 """Build blind packets and join two independent assessments to verified local sources."""
 import json
 import re
+import unicodedata
 from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
@@ -9,9 +10,13 @@ from collect import extract, sha
 from work.scholar_audit import RULES, VOCAB, digest, context_review
 
 
+class ValidationError(ValueError):
+    """Raised when evidence, roster, or assessment validation fails."""
+
+
 def require(ok, message):
     if not ok:
-        raise ValueError(message)
+        raise ValidationError(message)
 
 
 def load(path):
@@ -25,6 +30,106 @@ def fingerprint(obj):
 def write(path, obj):
     with path.open('x', encoding='utf8') as f:
         json.dump(obj, f, ensure_ascii=False, indent=2)
+
+
+PREFIX_AFFIX_RE = re.compile(
+    r'^(?:(?:prof\.?|professor|(?:associate|assistant|adjunct|visiting|emerit(?:us|a|i)|clinical|research|full|chair)\s+prof(?:essor|\.)?|'
+    r'dr\.?|mr\.?|ms\.?|mrs\.?|miss|mx\.?|sir|dame|rev\.?|ir\.?|ing\.?)\s+)+',
+    re.I,
+)
+UNAMBIGUOUS_SUFFIX_RE = re.compile(
+    r'(?:[,\s]+(?:ph\.?\s*d\.?|d\.?\s*phil\.?|ed\.?\s*d\.?|m\.?\s*sc\.?|b\.?\s*sc\.?|'
+    r'm\.?\s*b\.?\s*a\.?|f\.?\s*r\.?\s*s\.?|f\.?\s*b\.?\s*a\.?|f\.?\s*a\.?\s*a\.?|f\.?\s*r\.?\s*c\.?\s*p\.?|esq\.?))+$',
+    re.I,
+)
+DOTTED_SUFFIX_RE = re.compile(
+    r'(?:[,\s]+(?:m\.d\.?|j\.d\.?|m\.a\.?|b\.a\.?))+$',
+    re.I,
+)
+COMMA_UPPER_SUFFIX_RE = re.compile(r',\s*(?:MD|JD|MA|BA)$')
+NON_RESEARCH_HINT = re.compile(
+    r'\b(?:ph\.?d\.?|m\.?sc\.?|b\.?sc\.?|bachelor|master|doctoral|dissertation|thesis|teaches|teaching|courses?\s+(?:in|on)|'
+    r'professor\s+of|department\s+of|school\s+of|faculty\s+of|team\s+(?:with|has)\s+expertise|award|prize|fellowship|'
+    r'(?:using|uses?|used|apply(?:ing)?|applies|employ(?:s|ing)?)\s+(?:\w+\s+){0,3}(?:machine\s+learning|deep\s+learning|ai|python|matlab|software|tools?|methods?|techniques?)|'
+    r'(?:machine\s+learning|deep\s+learning|ai|llm|data|software|simulation)[- ]based|'
+    r'funded|grant|projects?|co-?author(?:ed)?|et\s+al\.|vol\.|pp\.)\b|'
+    r'博士学位|硕士学位|学士学位|任教于|讲授课程|团队专长|获奖|资助项目|主持项目|参与项目|(?:利用|使用|运用)(?:机器学习|深度学习|人工智能|软件|工具)',
+    re.I,
+)
+QUOTE_TRANSLATE = str.maketrans({
+    '\u2018': "'", '\u2019': "'", '\u201c': '"', '\u201d': '"',
+    '\xa0': ' ', '\u200b': '', '\u00ad': '',
+})
+
+
+def strip_affixes(name):
+    prev = None
+    cur = ' '.join((name or '').split()).strip(' ,;')
+    while cur and cur != prev:
+        prev = cur
+        cur = PREFIX_AFFIX_RE.sub('', cur).strip(' ,;')
+        cur = UNAMBIGUOUS_SUFFIX_RE.sub('', cur).strip(' ,;')
+        cur = DOTTED_SUFFIX_RE.sub('', cur).strip(' ,;')
+        m = COMMA_UPPER_SUFFIX_RE.search(cur)
+        if m:
+            head = cur[:m.start()].strip()
+            if head and not (len(head.split()) == 1 and head.isupper()):
+                cur = head.strip(' ,;')
+    return cur
+
+
+def _name_tokens(name):
+    folded = ''.join(ch for ch in unicodedata.normalize('NFKD', strip_affixes(name))
+                     if not unicodedata.combining(ch))
+    return set(re.findall(r'\w+', folded.casefold()))
+
+
+def name_variants(name):
+    cleaned = strip_affixes(name)
+    variants = {' '.join(cleaned.casefold().split())}
+    if cleaned.count(',') == 1:
+        surname, given = [part.strip() for part in cleaned.split(',')]
+        if surname and given:
+            variants.add(' '.join(f'{given} {surname}'.casefold().split()))
+    return {v for v in variants if v}
+
+
+def matches_person_name(person, source, block_name):
+    expected = source.get('raw_name') or person.get('raw_name')
+    if expected:
+        allowed = {expected} if isinstance(expected, str) else set(expected)
+        if block_name not in allowed:
+            return False
+        p_tokens = _name_tokens(person['name'])
+        b_tokens = _name_tokens(block_name)
+        if not p_tokens or not b_tokens:
+            return False
+        if p_tokens <= b_tokens or b_tokens <= p_tokens:
+            return True
+        common = p_tokens & b_tokens
+        if len(common) >= 2:
+            return True
+        if len(common) == 1:
+            p_rest, b_rest = p_tokens - common, b_tokens - common
+            return ((bool(p_rest) and all(len(t) == 1 and any(u.startswith(t) for u in b_rest) for t in p_rest))
+                    or (bool(b_rest) and all(len(t) == 1 and any(u.startswith(t) for u in p_rest) for t in b_rest)))
+        return False
+    if block_name == person['name']:
+        return True
+    return bool(name_variants(person['name']) & name_variants(block_name))
+
+
+def normalize_quote_text(text):
+    return ' '.join((text or '').translate(QUOTE_TRANSLATE).split())
+
+
+def quote_in_text(quote, text):
+    if not isinstance(quote, str) or not quote.strip():
+        return False
+    if quote in text:
+        return True
+    norm_q = normalize_quote_text(quote)
+    return bool(norm_q) and norm_q in normalize_quote_text(text)
 
 
 def packets(folder, roster, vocab=VOCAB):
@@ -67,17 +172,20 @@ def packets(folder, roster, vocab=VOCAB):
         key = person['key']
         require(key.strip() and key not in result and person['identity'].strip(), '身份键或核对依据异常')
         evidence = []
-        for source in person['sources']:
+        detail_urls = set()
+        for idx, source in enumerate(person['sources']):
             meta, blocks = page(source['file'])
             i = source['block']
             require(type(i) is int and 0<=i<len(blocks), '人员块越界')
             block = blocks[i]
-            require(block['state']=='候选' and block['name']==person['name'], '姓名不符或多人块')
+            require(block['state']=='候选' and matches_person_name(person, source, block['name']), '姓名不符或多人块')
             require(source['match'].strip(), '缺本人关联')
             url = meta['final_url']
             location = (url,meta['sha256'],i)
             require(location not in used['block'], '人员块重复归属')
             used['block'][location] = key
+            if idx > 0 or meta.get('detail'):
+                detail_urls.add(url)
             evidence.append(dict(source_url=url,sha256=meta['sha256'],fetched=meta['fetched_at'],
                                  match=source['match'],**block))
             if 'passages' in source:
@@ -92,10 +200,9 @@ def packets(folder, roster, vocab=VOCAB):
         require(evidence and person['type'].strip() and person['unit'].strip(), '缺身份信息')
         email, home = person.get('email',''), person.get('home','')
         if email:
-            require(any(email in e['mailto'] for e in evidence), '邮箱不在本人块')
+            require(any(email.casefold() in {m.casefold() for m in e['mailto']} for e in evidence), '邮箱不在本人块')
         if home:
-            require(any(home==e['source_url'] for e in evidence[1:]),
-                    '缺本人详情页')
+            require(home in detail_urls, '缺本人详情页')
         for field, value in [('email',email),('home',home),('id',person.get('id',''))]:
             if value:
                 require(value.casefold() not in used[field], '跨人冲突 '+field)
@@ -105,19 +212,74 @@ def packets(folder, roster, vocab=VOCAB):
     return result
 
 
-def sentence_context(text, quote):
+def sentence_boundaries(text):
     boundaries = [0]
     for boundary in re.finditer(r'(?<=[.!?])\s+(?=[A-Z0-9])|(?<=[。！？])\s*',text):
         end = boundary.start()
-        if re.search(r'(?:\b(?:Dr|Prof|Mr|Ms|Mrs|St|Jr|Sr|vs|etc|al|Fig|No)|\b[A-Z]|\b(?:[A-Z][a-z]?\.)+[A-Z][a-z]?)\.$',
+        if re.search(r'(?:\b(?:Dr|Prof|Mr|Ms|Mrs|St|Jr|Sr|vs|etc|al|Fig|No|Dept|Univ)|\b[A-Z]|\b(?:[A-Z][a-z]?\.)+[A-Z][a-z]?)\.$',
                      text[max(0,end-24):end]):
             continue
         boundaries.append(boundary.end())
     boundaries.append(len(text))
+    return boundaries
+
+
+def split_sentences(text):
+    text = (text or '').strip()
+    if not text:
+        return []
+    bounds = sentence_boundaries(text)
+    return [s for a, b in zip(bounds, bounds[1:]) if (s := text[a:b].strip())]
+
+
+def sentence_context(text, quote):
+    boundaries = sentence_boundaries(text)
     for match in re.finditer(re.escape(quote),text):
         left = max(p for p in boundaries if p<=match.start())
         right = min(p for p in boundaries if p>=match.end())
         yield text[left:right].strip()
+
+
+def packet_spans(packet):
+    spans, seen = [], set()
+    for i, e in enumerate(packet['evidence']):
+        blocks = e.get('passages', [])
+        if e.get('manual_passages'):
+            blocks = [s for quote in blocks for s in sentence_context(e['text'], quote)]
+        else:
+            blocks = blocks[:3]
+        if not blocks:
+            blocks = [e['text']]
+        for block in dict.fromkeys(blocks):
+            for sent in split_sentences(block):
+                if (i, sent) not in seen and quote_in_text(sent, e['text']):
+                    seen.add((i, sent))
+                    spans.append([i, sent])
+    return spans
+
+
+def expand_span_item(raw_item, spans):
+    if not isinstance(raw_item, dict) or ('span' not in raw_item and 'spans' not in raw_item):
+        return raw_item
+    idxs = [raw_item['span']] if 'span' in raw_item else raw_item['spans']
+    require(isinstance(idxs, list) and idxs and all(type(x) is int and 0 <= x < len(spans) for x in idxs),
+            '句索引越界或无效')
+    src = spans[idxs[0]][0]
+    require(all(spans[x][0] == src for x in idxs), '跨来源句索引须分开引用')
+    quote = ' '.join(spans[x][1] for x in idxs)
+    item = dict(raw_item)
+    item.setdefault('source', src)
+    item.setdefault('quote', quote)
+    item.setdefault('role', '本人')
+    item.setdefault('time', '未注明')
+    item.setdefault('result', '通过')
+    topic = item.get('topic', '').strip() if isinstance(item.get('topic'), str) else ''
+    reason = item.get('reason', '').strip() if isinstance(item.get('reason'), str) else ''
+    item.setdefault('object', topic)
+    item.setdefault('contribution', reason)
+    if item.get('level') in ('高', '中'):
+        item.setdefault('limit', '无明显局限')
+    return item
 
 
 def compact(packet):
@@ -136,8 +298,14 @@ def compact(packet):
                 texts.append(span)
             indices.append(texts.index(span))
         sources.append([i,indices,e['source_url'],e['block']])
-    return dict(token=packet['token'],name=packet['name'],school=packet['school'],
-                texts=texts,sources=sources)
+    indexed_spans = packet_spans(packet)
+    hints = {str(idx): '疑似学历/授课/职务/团队/工具/项目线索，不可单作当前研究依据'
+             for idx, (_, sent) in enumerate(indexed_spans) if NON_RESEARCH_HINT.search(sent)}
+    out = dict(token=packet['token'],name=packet['name'],school=packet['school'],
+               texts=texts,sources=sources,spans=indexed_spans)
+    if hints:
+        out['hints'] = hints
+    return out
 
 
 ORDER_PENDING = '，须裁决排序'
@@ -151,12 +319,87 @@ def order_conflict(left, right):
     return ''
 
 
+def validate_single_check(check, label, scope, packet, contributions, side_key):
+    require(isinstance(check, dict), '复核项结构异常')
+    require(check.get('level') in ('高','中','低'), '等级无效')
+    require(check.get('result')=='通过' and check.get('kind') in ('本人研究陈述','个人研究字段','本人项目','连续成果'),
+            '证据资格待核')
+    require(all(isinstance(check.get(k), str) and check[k].strip()
+                for k in ('role','topic','reason','quote','limit','time')), '缺复核信息')
+    n = check.get('source')
+    require(type(n) is int and 0<=n<len(packet['evidence']), '来源越界')
+    e = packet['evidence'][n]
+    require(quote_in_text(check['quote'], e['text']), '本人块内无原文')
+    require(check.get('focus')=='本人研究', '工具、背景或本人贡献待核')
+    require(isinstance(check.get('object'),str) and check['object'].strip(), '缺研究对象')
+    require(isinstance(check.get('contribution'),str), '缺研究贡献')
+    claim = ' '.join(check['contribution'].casefold().split()).strip(' .。!！')
+    require(claim and claim not in contributions[side_key], '缺独立研究贡献或与前项重复')
+    risks = set(context_review(scope, label, check['quote']))
+    if label!=next(iter(scope)) and any(
+            t!=label and v.get('source')==n and isinstance(v.get('quote'),str)
+            and v['quote'].strip() and (quote_in_text(v['quote'], check['quote']) or quote_in_text(check['quote'], v['quote']))
+            for t,v in scope.items()):
+        risks.add('摘录重叠，须区分每项贡献')
+    if check['kind']=='连续成果':
+        works = check.get('works')
+        require(isinstance(works, list) and all(isinstance(w, dict) for w in works), '未核实独立成果')
+        for work in works:
+            require(all(k in work and str(work[k]).strip() for k in ('id','title','year','role','type')),'成果信息不足')
+            j = work.get('source')
+            require(type(j) is int and 0<=j<len(packet['evidence']) and
+                    quote_in_text(work['title'], packet['evidence'][j]['text']),'成果题名无法定位')
+        require(len({w['id'] for w in works})>=2 and len({w['title'] for w in works})>=2,'未核实独立成果')
+    if check['kind'] in ('本人项目','连续成果'):
+        require(check['level']!='高' and isinstance(check.get('details'), str) and check['details'].strip(),
+                '项目或成果需另核角色与连续性')
+    if check['level']=='低':
+        require(check['limit'] not in ('无','无局限','无明显局限'), '缺推断限制')
+    return claim, risks
+
+
 def classify(packet, first, second, labels, ruling=None, adjudication=None):
     accepted, pending = [], []
+    spans = packet_spans(packet)
+    if second is None:
+        require(adjudication is None and ruling is None, '单判记录不能直接附裁决')
+        require(isinstance(first, dict) and first.get('token')==packet['token']
+                and isinstance(first.get('author'), str) and first['author'].strip(), '身份、证据或版本已变化')
+        raw_items = first.get('items')
+        require(isinstance(raw_items, list) and len(raw_items)<=3, '标签数量异常')
+        if not raw_items:
+            return [], ['初判空白，须独立复核或补查']
+        tags = [v.get('label') if isinstance(v, dict) else None for v in raw_items]
+        valid = {}
+        for i, tag in enumerate(tags):
+            if not isinstance(tag, str) or tag not in labels or tags.count(tag) > 1:
+                pending.append(f'初判第{i+1}项标签无效或重复')
+            else:
+                try:
+                    valid[tag] = expand_span_item(raw_items[i], spans)
+                except ValidationError as exc:
+                    pending.append(f'{tag} {exc}')
+        if pending or not valid:
+            return [], pending
+        if len(valid) > 1:
+            return [], ['多方向记录须独立双盲复核']
+        label, item = next(iter(valid.items()))
+        contributions = defaultdict(set)
+        try:
+            _, risks = validate_single_check(item, label, valid, packet, contributions, 'decision')
+        except ValidationError as exc:
+            return [], [f'{label} {exc}']
+        if item['level'] != '高' or item['kind'] not in ('本人研究陈述', '个人研究字段'):
+            return [], [f'{label} 中低置信度或项目成果记录须独立双盲复核']
+        if risks or NON_RESEARCH_HINT.search(item['quote']):
+            return [], [f'{label} 存在语境或干扰线索，须独立双盲复核']
+        return [item], []
+
     sides = []
     for side,record in zip(('初判','复核'),(first,second)):
-        require(record['token']==packet['token'] and record['author'].strip(), '身份、证据或版本已变化')
-        items = record['items']
+        require(isinstance(record, dict) and record.get('token')==packet['token']
+                and isinstance(record.get('author'), str) and record['author'].strip(), '身份、证据或版本已变化')
+        items = record.get('items')
         require(isinstance(items,list) and len(items)<=3, '标签数量异常')
         tags = [v.get('label') if isinstance(v,dict) else None for v in items]
         valid = {}
@@ -164,7 +407,10 @@ def classify(packet, first, second, labels, ruling=None, adjudication=None):
             if not isinstance(tag,str) or tag not in labels or tags.count(tag)>1:
                 pending.append(f'{side}第{i+1}项标签无效或重复')
             else:
-                valid[tag] = items[i]
+                try:
+                    valid[tag] = expand_span_item(items[i], spans)
+                except ValidationError as exc:
+                    pending.append(f'{tag} {exc}')
         sides.append(valid)
     require(first['author'].strip().casefold()!=second['author'].strip().casefold(), '不能自审')
     proposed,other = sides
@@ -186,10 +432,11 @@ def classify(packet, first, second, labels, ruling=None, adjudication=None):
         if label not in candidates or 'discovery' in d:
             discovery = d['discovery']
             author = discovery['author'].strip().casefold()
-            require(author and author not in authors and author!=judge and discovery['item']['label']==label
+            disc_item = expand_span_item(discovery['item'], spans)
+            require(author and author not in authors and author!=judge and disc_item['label']==label
                     and d['discovery_token']==fingerprint(discovery),
                     '新增方向须独立提出并复核')
-            candidates[label] = discovery['item']
+            candidates[label] = disc_item
     for label in candidates:
         d = decisions.get(label)
         if d and d['result']!='通过':
@@ -198,16 +445,17 @@ def classify(packet, first, second, labels, ruling=None, adjudication=None):
             continue
         try:
             if d:
-                valid = d['valid']
+                valid = d.get('valid')
                 require(isinstance(valid,list) and valid and len(set(valid))==len(valid)
                         and set(valid)<=({'discovery'} if 'discovery' in d
                                          else {'decision','review'}), '须指定独立验真的来源')
                 sources = {'decision':proposed,'review':other,'discovery':candidates}
                 require(all(label in sources[n] for n in valid), '裁决引用了未提出该项的一方')
                 checks = [(name,sources[name][label]) for name in valid]
+                require('level' in d and 'reason' in d, '缺裁决等级或理由')
                 item = dict(checks[0][1],level=d['level'],reason=d['reason'])
                 if d['level']=='低':
-                    require(d.get('limit','').strip(), '须说明裁决推断局限')
+                    require(isinstance(d.get('limit'), str) and d['limit'].strip(), '须说明裁决推断局限')
                 if 'limit' in d:
                     item['limit'] = d['limit']
                 checks.append(('final',item))
@@ -215,45 +463,16 @@ def classify(packet, first, second, labels, ruling=None, adjudication=None):
                 require(label in proposed, '初判缺失')
                 require(label in other, '复核缺失')
                 item,peer = proposed[label],other[label]
-                require(peer['level']==item['level'], '等级不一致或无效')
-                require(item['source']==peer['source'], '证据来源不同，须裁决')
+                require(peer.get('level')==item.get('level'), '等级不一致或无效')
+                require(item.get('source')==peer.get('source'), '证据来源不同，须裁决')
                 checks = [('decision',item),('review',peer)]
             claims = []
             risks = set()
             for i,check in checks:
-                require(check['level'] in ('高','中','低'), '等级无效')
-                require(check['result']=='通过' and check['kind'] in ('本人研究陈述','个人研究字段','本人项目','连续成果'),
-                        '证据资格待核')
-                require(all(check[k].strip() for k in ('role','topic','reason','quote','limit','time')), '缺复核信息')
-                n = check['source']
-                require(type(n) is int and 0<=n<len(packet['evidence']), '来源越界')
-                e = packet['evidence'][n]
-                require(check['quote'] in e['text'], '本人块内无原文')
-                require(check.get('focus')=='本人研究', '工具、背景或本人贡献待核')
-                require(isinstance(check.get('object'),str) and check['object'].strip(), '缺研究对象')
-                require(isinstance(check.get('contribution'),str), '缺研究贡献')
-                claim = ' '.join(check['contribution'].casefold().split()).strip(' .。!！')
-                require(claim and claim not in contributions[i], '缺独立研究贡献或与前项重复')
-                claims.append((i,claim))
                 scope = candidates if d else (proposed if i=='decision' else other)
-                risks.update(context_review(scope,label,check['quote']))
-                if label!=next(iter(scope)) and any(
-                        t!=label and v.get('source')==n and isinstance(v.get('quote'),str)
-                        and v['quote'].strip() and (v['quote'] in check['quote'] or check['quote'] in v['quote'])
-                        for t,v in scope.items()):
-                    risks.add('摘录重叠，须区分每项贡献')
-                if check['kind']=='连续成果':
-                    works=check['works']
-                    require(len({w['id'] for w in works})>=2 and len({w['title'] for w in works})>=2,'未核实独立成果')
-                    for work in works:
-                        require(all(str(work[k]).strip() for k in ('id','title','year','role','type')),'成果信息不足')
-                        j=work['source']
-                        require(type(j) is int and 0<=j<len(packet['evidence']) and
-                                work['title'] in packet['evidence'][j]['text'],'成果题名无法定位')
-                if check['kind'] in ('本人项目','连续成果'):
-                    require(check['level']!='高' and check['details'].strip(), '项目或成果需另核角色与连续性')
-                if check['level']=='低':
-                    require(check['limit'] not in ('无','无局限','无明显局限'), '缺推断限制')
+                claim, item_risks = validate_single_check(check, label, scope, packet, contributions, i)
+                claims.append((i, claim))
+                risks.update(item_risks)
             if risks:
                 require(all(isinstance(v.get('context'),str) and v['context'].strip()
                             for _,v in checks), '需语境复核：'+'、'.join(sorted(risks)))
@@ -263,7 +482,7 @@ def classify(packet, first, second, labels, ruling=None, adjudication=None):
                 contributions[i].add(claim)
             contributions['final'].add(final)
             accepted.append(item)
-        except (KeyError,ValueError,TypeError,AttributeError) as exc:
+        except ValidationError as exc:
             pending.append(label+' '+str(exc))
     require(len(accepted)<=3, '裁决保留项超过三项')
     kept = [v['label'] for v in accepted]
@@ -291,16 +510,27 @@ def classify(packet, first, second, labels, ruling=None, adjudication=None):
     return accepted,pending
 
 
+def needs_double_review(packet, first_record, labels):
+    if not first_record:
+        return True
+    try:
+        accepted, pending = classify(packet, first_record, None, labels)
+    except ValidationError as exc:
+        key = packet.get('key', '')
+        raise ValidationError(f'{key}: {exc}' if key else str(exc)) from exc
+    return not accepted or bool(pending)
+
+
 def reuse(batch, cards, approved, labels):
     reused = {}
     for key,packet in batch.items():
         card = cards.get(key)
-        if (not card or card['packet'] != packet or card['pending']
+        if (not card or 'decision' not in card or card['packet'] != packet or card['pending']
                 or 'unranked' in card or 'unresolved' in card):
             continue
         if approved.get(key) != fingerprint(card):
             continue
-        items,pending = classify(packet,card['decision'],card['review'],labels,card.get('order'),card.get('adjudication'))
+        items,pending = classify(packet,card['decision'],card.get('review'),labels,card.get('order'),card.get('adjudication'))
         if items and not pending and all(v['level']!='低' for v in items):
             reused[key] = {k:card[k] for k in ('decision','review','adjudication','order') if k in card}
     return reused
@@ -308,20 +538,28 @@ def reuse(batch, cards, approved, labels):
 
 if __name__=='__main__':
     import argparse
+    from work.scholar_audit import read_table
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('folder',type=Path)
     parser.add_argument('--vocab',type=Path,default=VOCAB)
     parser.add_argument('--compact',action='store_true')
+    parser.add_argument('--needs-review',action='store_true',help='筛出未通过单判绿通、需进入独立双盲复核的盲包')
     parser.add_argument('--reuse',type=Path,help='已独立验收的阶段目录，含 approved.json')
     args=parser.parse_args()
     root=args.folder
     batch=packets(root,load(root/'roster.json'),args.vocab)
+    table=read_table(args.vocab)
+    labels={r[table[0].index('专业方向')] for r in table[1:]}
     if args.reuse:
-        from work.scholar_audit import read_table
-        table=read_table(args.vocab)
-        labels={r[table[0].index('专业方向')] for r in table[1:]}
         reused=reuse(batch,load(args.reuse/'cards.json'),load(args.reuse/'approved.json'),labels)
         write(root/'reused.json',reused)
         batch={k:p for k,p in batch.items() if k not in reused}
-    write(root/'blind.json',{k:compact(p) for k,p in batch.items()} if args.compact else batch)
-    print(len(batch))
+    if args.needs_review:
+        decisions=load(root/'decision.json') if (root/'decision.json').is_file() else {}
+        existing=load(root/'review.json') if (root/'review.json').is_file() else {}
+        target={k:p for k,p in batch.items() if k not in existing and needs_double_review(p,decisions.get(k),labels)}
+        write(root/'blind_review.json',{k:compact(p) for k,p in target.items()} if args.compact else target)
+        print(len(target))
+    else:
+        write(root/'blind.json',{k:compact(p) for k,p in batch.items()} if args.compact else batch)
+        print(len(batch))

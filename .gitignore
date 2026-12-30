@@ -2,6 +2,7 @@
 !/.gitignore
 !/*.md
 !/labels.csv
+!/requirements.txt
 !/*.py
 !/work/
 !/work/*.py

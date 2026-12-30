@@ -153,6 +153,34 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(result["跳过项"], 2)
         self.assertEqual(result["异常行号"], [2])
 
+    def test_v2_short_basis_and_card_context(self):
+        self.row[13] = "化学｜低｜推断，仅岗位，持续性未证实\n生物化学｜低｜推断，仅单位线索，待补查"
+        self.row[14] = "低"
+        self.write(self.row)
+        result = self.check()
+        self.assertEqual(result["仅岗位依据"]["行号及标签"], [(2, "化学")])
+        self.assertEqual(result["仅单位线索"]["行号及标签"], [(2, "生物化学")])
+
+        self.vocab.write_text("专业方向\n机械工程\n", encoding="utf-8-sig")
+        self.row[12] = "机械工程"
+        self.row[13] = "机械工程｜高｜研究机制分析"
+        self.row[14] = "高"
+        self.write(self.row)
+        packet = dict(key="001", token="tok", evidence=[dict(text="I study game mechanics and robot dynamics.")])
+        decision = dict(token="tok", author="A", items=[dict(
+            label="机械工程", level="高", kind="本人研究陈述", focus="本人研究",
+            source=0, role="本人", time="当前", topic="机制研究", object="机器人动力学",
+            contribution="机器人动力学建模", reason="研究机制分析",
+            quote="I study game mechanics and robot dynamics.", limit="无", result="通过",
+            context="排除游戏机制干扰，核心为机器人动力学",
+        )])
+        peer = dict(decision, author="B")
+        self.save("cards.json", {"001": dict(packet=packet, decision=decision, review=peer,
+                                             pending=[], row=self.row)})
+        v2_report = self.check()
+        self.assertEqual(v2_report["学科语境待复核"]["标签项数"], 1)
+        self.assertEqual(v2_report["快照检查"]["证据卡原文核对"]["匹配项"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

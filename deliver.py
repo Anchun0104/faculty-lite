@@ -8,8 +8,36 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
-from review import ORDER_PENDING, classify, load, packets, require, write
+from review import ORDER_PENDING, classify, load, packets, quote_in_text, require, write
 from work.scholar_audit import RULES, VOCAB, audit, columns, digest, read_table
+
+GENERIC_TITLES = {'faculty', 'academic staff', 'research staff', 'staff', 'academic personnel', 'people'}
+
+
+def resolve_title(person, sources):
+    if 'title' in person:
+        chosen = (person['title'] or '').strip()
+        if chosen:
+            parts = [s.strip() for s in re.split(r'[；/]', chosen) if s.strip()]
+            require(parts and all(any(quote_in_text(part, f"{e['title']} {e['text']}") for e in sources)
+                                  for part in parts), '核定职称在本人证据中无依据')
+        return chosen
+    primary = sources[0]['title']
+    if primary and primary.strip().casefold() not in GENERIC_TITLES:
+        return primary
+    return next((e['title'] for e in sources[1:]
+                 if e['title'] and e['title'].strip().casefold() not in GENERIC_TITLES), primary)
+
+
+def change_meta(roster, key, field):
+    records = roster.get('changes')
+    require(isinstance(records, dict) and key in records, f'人员 {key} 字段 {field} 变更缺少 roster.changes 记录')
+    entry = records[key]
+    if isinstance(entry, dict):
+        entry = entry.get(field, entry.get('*'))
+    require(isinstance(entry, list) and len(entry) == 3 and all(isinstance(v, str) for v in entry),
+            f'人员 {key} 字段 {field} 变更记录格式须为 [原因, 证据URL, 变更日期]')
+    return entry
 
 
 def assemble(root, vocab):
@@ -17,8 +45,10 @@ def assemble(root, vocab):
     batch = packets(root,roster,vocab)
     table = read_table(vocab)
     labels = {r[table[0].index('专业方向')] for r in table[1:]}
-    first, second = [load(root/file) for file in ('decision.json','review.json')]
-    require(set(first)==set(second)==set(batch) and batch, '冻结名册与判定不一致')
+    first = load(root/'decision.json')
+    second = load(root/'review.json') if (root/'review.json').exists() else {}
+    require(batch and set(first)==set(batch) and isinstance(second, dict) and set(second)<=set(batch),
+            '冻结名册与判定不一致')
 
     def rulings(name):
         path = root/name
@@ -35,8 +65,11 @@ def assemble(root, vocab):
         packet = batch[key]
         sources = packet['evidence']
         entry = sources[0]
-        items, pending = classify(packet,first[key],second[key],labels,orders.get(key),judgments.get(key))
-        card = dict(packet=packet,decision=first[key],review=second[key],pending=pending)
+        actual_title = resolve_title(p, sources)
+        peer = second.get(key)
+        items, pending = classify(packet,first[key],peer,labels,orders.get(key),judgments.get(key))
+        card = (dict(packet=packet,decision=first[key],review=peer,pending=pending)
+                if peer is not None else dict(packet=packet,decision=first[key],pending=pending))
         if key in judgments:
             card['adjudication'] = judgments[key]
         if p.get('identity_pending'):
@@ -50,6 +83,7 @@ def assemble(root, vocab):
             card['unranked'] = sorted(v['label'] for v in items)
             items = []
         basis, urls = [], []
+        review_ref = ('review.json#'+key) if peer is not None else ('tiered_greenlight#'+key)
         for v in items:
             e = sources[v['source']]
             url = e['source_url']
@@ -61,17 +95,22 @@ def assemble(root, vocab):
             require(not re.search('[｜\r\n]',reason), '短理由不能分行或包含分隔符')
             basis.append('｜'.join([v['label'],v['level'],reason]))
             reviews.append(dict(row=i,person=key,label=v['label'],level=v['level'],
-                                decision='decision.json#'+key,review='review.json#'+key,
+                                decision='decision.json#'+key,review=review_ref,
                                 evidence=e['sha256'],locator=f"{url} block {e['block']}",result='通过'))
             if key in judgments and v['label'] in judgments[key]['items']:
                 reviews[-1]['adjudication'] = 'adjudication.json#'+key
         email = p.get('email','')
-        email_url = next((e['source_url'] for e in sources if email and email in e['mailto']),'')
+        email_url = next((e['source_url'] for e in sources
+                          if email and email.casefold() in {m.casefold() for m in e['mailto']}),'')
         level = min((v['level'] for v in items),key=['低','中','高'].index,default='待核查')
-        for field,missing in [('邮箱',not email),('职称',not entry['title']),
-                              ('学科方向',not items and 'unranked' not in card)]:
+        gaps = p.get('gaps', {})
+        for field,missing in [('邮箱',not email),('职称',not actual_title),
+                              ('学科方向',not items and 'unranked' not in card and 'unresolved' not in card)]:
             if missing:
-                pending.append(field+' '+p['gaps'][field])
+                require(field in gaps, f'人员 {key} 缺少 gaps[{field}] 说明')
+                pending.append(field+' '+gaps[field])
+        if actual_title and actual_title.strip().casefold() in GENERIC_TITLES and '职称' in gaps:
+            pending.append('职称 '+gaps['职称'])
         for issue in pending:
             issues.append([key,p['name'],issue,p['channels'],p['checked'],p['next']])
         if pending:
@@ -80,7 +119,7 @@ def assemble(root, vocab):
             date.fromisoformat(p[field])
         require(p['first']<=p['checked'], '核查日期异常')
         faculty = '' if p['unit'].strip().casefold()==roster['school'].strip().casefold() else p['unit']
-        row = [p['name'],entry['title'],p['type'],roster['school'],faculty,p.get('department',''),
+        row = [p['name'],actual_title,p['type'],roster['school'],faculty,p.get('department',''),
                p.get('campus',''),email,email_url,'官方明确公开' if email else p['email_status'],
                p.get('home',''),'；'.join(dict.fromkeys(v['topic'] for v in items)),
                '；'.join(v['label'] for v in items),'\n'.join(basis),level,'\n'.join(dict.fromkeys(urls)),
@@ -136,9 +175,15 @@ def workbook(path, rows, issues, roster, table, vocab, changes):
           ['规则 SHA256',digest(RULES)],['词表 SHA256',digest(vocab)],['收录','核实当前教学或研究职责'],
           ['邮箱','本人公开地址'],['分类','按主线逐项复核，完整依据见本地证据卡'],
           ['日期','首次采集及实际核查日期'],['范围',roster['scope']]],[22,75])
-    metrics = {'人数':'COUNTA(学者信息!A:A)-1','邮箱完整率':'(COUNTA(学者信息!H:H)-1)/B2',
-               '方向非空率':'(COUNTA(学者信息!M:M)-1)/B2',
-               '至少一项高中置信度':'(COUNTIF(学者信息!N:N,"*｜高｜*")+COUNTIF(学者信息!N:N,"*｜中｜*")-COUNTIFS(学者信息!N:N,"*｜高｜*",学者信息!N:N,"*｜中｜*"))/B2',
+    bound = max(10000, len(rows) + 1000)
+    high_mid_formula = (
+        f'IF(B2=0,0,SUMPRODUCT(--((ISNUMBER(FIND("｜高｜",学者信息!N2:N{bound}))'
+        f'+ISNUMBER(FIND("｜中｜",学者信息!N2:N{bound})))>0))/B2)'
+    )
+    metrics = {'人数':'COUNTA(学者信息!A:A)-1',
+               '邮箱完整率':'IF(B2=0,0,(COUNTA(学者信息!H:H)-1)/B2)',
+               '方向非空率':'IF(B2=0,0,(COUNTA(学者信息!M:M)-1)/B2)',
+               '至少一项高中置信度':high_mid_formula,
                **{v:f'COUNTIF(学者信息!O:O,"{v}")' for v in ('高','中','低','待核查')},
                '90%目标人数':'ROUNDUP(B2*0.9,0)'}
     summary = sheet('汇总',['指标','值'],[[name] for name in metrics]+[['待核查人数（导出时）',len({r[0] for r in issues})],
@@ -163,7 +208,9 @@ def verify(root, out, vocab=VOCAB):
     from openpyxl import load_workbook
     rows,reviews,issues,cards,roster,table = assemble(root,vocab)
     require(not any('unranked' in card for card in cards.values()), '尚有排序待裁决，禁止发布')
-    path, = out.glob('*.csv')
+    csvs = [p for p in out.glob('*.csv') if p.with_suffix('.xlsx').is_file()] or list(out.glob('*.csv'))
+    require(len(csvs) == 1, '输出目录主表 CSV 不唯一或缺失')
+    path = csvs[0]
     require(load(out/'cards.json')==cards, '证据卡不一致')
     require(read_table(path)==[columns(),*rows], '主表与原始证据不一致')
     signature=digest(path)
@@ -192,8 +239,10 @@ def deliver(root, out, vocab=VOCAB, previous=None):
             after=cards[key]['row'] if key in cards else ['']*21
             for field,a,b in zip(columns(),before,after,strict=True):
                 if a!=b:
-                    changes.append([key,roster['school'],field,a,b,*roster['changes'][key]])
-    name=roster['school']+'_学者信息库_'+('学科复核_' if previous else '')+date.today().isoformat()
+                    changes.append([key,roster['school'],field,a,b,*change_meta(roster,key,field)])
+    rev_tag = (roster.get('revision_tag','学科复核').strip() + '_') if previous else ''
+    suffix = ('_' + roster['version_suffix'].strip().lstrip('_')) if roster.get('version_suffix','').strip() else ''
+    name=roster['school']+'_学者信息库_'+rev_tag+date.today().isoformat()+suffix
     require(not re.search(r'[\\/:*?"<>|]',name),'学校名包含非法路径字符')
     out.parent.mkdir(parents=True,exist_ok=True)
     require(not out.exists(),'输出目录已存在')

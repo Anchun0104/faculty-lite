@@ -116,14 +116,17 @@ if __name__=='__main__':
     options=parser.add_mutually_exclusive_group()
     options.add_argument('--reference',type=Path)
     options.add_argument('--collection-people',type=int)
+    parser.add_argument('--vocab',type=Path)
     args=parser.parse_args()
     raw=args.log.read_text(encoding='utf-8-sig')
     if args.collection_people is not None:
         report=collection([json.loads(line) for line in raw.splitlines() if line.strip()],args.collection_people)
     elif args.reference:
         from work.scholar_audit import read_table,VOCAB
+        table=read_table(args.vocab or VOCAB)
+        col=table[0].index('专业方向')
         reference=json.loads(args.reference.read_text(encoding='utf-8-sig'))
-        report=evaluate(json.loads(raw),reference,{r[0] for r in read_table(VOCAB)[1:]})
+        report=evaluate(json.loads(raw),reference,{r[col].strip() for r in table[1:]})
     else:
         report=summarize(json.loads(raw))
     print(json.dumps(report,ensure_ascii=False))
