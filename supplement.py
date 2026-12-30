@@ -160,10 +160,15 @@ if __name__=='__main__':
     if args.roster and args.fetch:
         parser.error('名册发现的入口须先核准')
     history=RequestHistory(args.folder/'index.jsonl',max_host_403=args.max_host_403)
-    plan=load(args.plan)
-    if args.roster:
-        plan,candidates=plan_from_roster(args.folder,plan,history)
-        write(args.report,dict(plan=plan,candidates=candidates))
-        raise SystemExit(0)
-    rows,pending=fetch_rounds(args.folder,plan,history,args.delay,args.workers) if args.fetch else next_sources(plan,history)
-    write(args.report,dict(people=rows,next_urls=list(pending)))
+    try:
+        plan=load(args.plan)
+        if args.roster:
+            plan,candidates=plan_from_roster(args.folder,plan,history)
+            write(args.report,dict(plan=plan,candidates=candidates))
+            raise SystemExit(0)
+        rows,pending=fetch_rounds(args.folder,plan,history,args.delay,args.workers) if args.fetch else next_sources(plan,history)
+        write(args.report,dict(people=rows,next_urls=list(pending)))
+    except (ValueError, FileExistsError, FileNotFoundError) as exc:
+        import sys
+        print(f'错误：{exc}', file=sys.stderr)
+        raise SystemExit(2)

@@ -5,7 +5,10 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from scholar_audit import audit, digest, subject_review
+try:
+    from work.scholar_audit import audit, digest, subject_review
+except ImportError:
+    from scholar_audit import audit, digest, subject_review
 
 
 class AuditTest(unittest.TestCase):

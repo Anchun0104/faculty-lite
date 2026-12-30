@@ -1,0 +1,29 @@
+{
+  "p002_bob_li": {
+    "reason": "目录页仅列出职称，无研究内容说明",
+    "sources": [
+      {
+        "url": "https://engineering.example.edu/people",
+        "tier": 1,
+        "channel": "既有快照",
+        "match": "目录页块 1",
+        "assessment": {
+          "by": "primary-assessor",
+          "result": "不足",
+          "reason": "目录卡片仅含姓名与职称，无研究方向文本",
+          "file": "<64-char-sha256-of-directory-json>.json",
+          "block": 1
+        }
+      },
+      {
+        "url": "https://profiles.example.edu/bob-li",
+        "tier": 2,
+        "channel": "官方个人档案",
+        "match": "学校科研门户同姓名、同院系且同官方邮箱",
+        "template": ["main", "h1", ".job-title"],
+        "body": "#research,#bio",
+        "detail": true
+      }
+    ]
+  }
+}

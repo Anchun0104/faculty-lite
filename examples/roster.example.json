@@ -1,0 +1,49 @@
+{
+  "school": "Example University",
+  "standard": "2.0",
+  "scope": "School of Engineering official faculty directory (current academic staff)",
+  "failures": "无",
+  "coverage": [
+    [
+      "School of Engineering",
+      "https://engineering.example.edu/people",
+      "已提取",
+      1,
+      "排除博士生、行政人员及已离职人员",
+      "无"
+    ]
+  ],
+  "people": [
+    {
+      "key": "p001_alice_chen",
+      "name": "Alice Chen",
+      "raw_name": "Prof. Alice Chen, PhD",
+      "type": "教师",
+      "unit": "School of Engineering",
+      "department": "Department of Mechanical Engineering",
+      "campus": "",
+      "identity": "官方目录与个人详情页姓名、单位及邮箱一致",
+      "email": "alice.chen@example.edu",
+      "email_status": "官方明确公开",
+      "home": "https://engineering.example.edu/people/alice-chen",
+      "id": "",
+      "first": "2026-12-30",
+      "checked": "2026-12-30",
+      "channels": "https://engineering.example.edu/people; https://engineering.example.edu/people/alice-chen",
+      "next": "无",
+      "notes": "",
+      "sources": [
+        {
+          "file": "<64-char-sha256-of-parsed-directory-json>.json",
+          "block": 0,
+          "match": "目录页姓名与学院匹配"
+        },
+        {
+          "file": "<64-char-sha256-of-parsed-detail-json>.json",
+          "block": 0,
+          "match": "由目录页跳转并核对姓名、职称与官方邮箱一致"
+        }
+      ]
+    }
+  ]
+}

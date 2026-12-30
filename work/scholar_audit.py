@@ -194,16 +194,20 @@ def snapshot_checks(folder, rows, details, labels, card_quotes=None, card_meta=N
                 card_meta["verified"] = True
             verified_quotes = 0
             for i,(key,c) in enumerate(cards.items(),2):
+                is_fast_card = c.get("mode") == "fast_candidate"
                 items,issues = classify(c["packet"],c["decision"],c.get("review"),labels,
-                                        c.get("order"),c.get("adjudication"))
+                                        c.get("order"),c.get("adjudication"),fast=is_fast_card)
                 identity_blocked = any(str(x).startswith("身份待核 ") for x in c.get("unresolved", []))
                 expected_tags = "" if ("unranked" in c or identity_blocked) else "；".join(v["label"] for v in items)
                 if (key!=c["packet"]["key"] or (issues and "unresolved" not in c)
                         or [v.strip() for v in c["row"]]!=rows[i]
                         or expected_tags!=rows[i][12]):
                     raise ValueError("逐标签裁决与主表不符")
-                if card_meta is not None and c.get("review") is None and items and not issues:
-                    card_meta["greenlight"].add((i, key))
+                if card_meta is not None and c.get("review") is None and items:
+                    if is_fast_card:
+                        card_meta["fast_single"].add((i, key))
+                    elif not issues:
+                        card_meta["greenlight"].add((i, key))
                 active_tags = set(rows[i][12].split("；")) if rows[i][12] else set()
                 for v in items:
                     if v["label"] in active_tags:
@@ -260,7 +264,7 @@ def audit(path, vocab=VOCAB, folder=None, details=False):
         raise ValueError("无数据或存在非 21 列记录")
     rows = {i: [v.strip() for v in r] for i, r in enumerate(data[1:], 2)}
     card_quotes = defaultdict(lambda: defaultdict(list))
-    card_meta = {"verified": False, "greenlight": set()}
+    card_meta = {"verified": False, "greenlight": set(), "fast_single": set()}
     checks = snapshot_checks(folder, rows, details, labels, card_quotes, card_meta)
     issues = defaultdict(list)
     indices = defaultdict(lambda: defaultdict(list))
@@ -326,7 +330,7 @@ def audit(path, vocab=VOCAB, folder=None, details=False):
     else:
         actual = Counter()
         invalid = []
-        greenlight = double_blind = 0
+        greenlight = double_blind = fast_single = 0
         for j, item in enumerate(reviews, 1):
             key = (item.get("row"), item.get("label"), item.get("level"))
             fields = ("person", "decision", "review", "evidence", "locator")
@@ -339,20 +343,29 @@ def audit(path, vocab=VOCAB, folder=None, details=False):
             person_key = item["person"].strip()
             review_ref = item["review"].strip()
             is_greenlight = review_ref.startswith("tiered_greenlight#")
+            is_fast = review_ref.startswith("fast_single_pass#")
             if is_greenlight and review_ref != "tiered_greenlight#" + person_key:
                 invalid.append(j)
                 continue
-            if card_meta["verified"] and is_greenlight != ((key[0], person_key) in card_meta["greenlight"]):
+            if is_fast and review_ref != "fast_single_pass#" + person_key:
+                invalid.append(j)
+                continue
+            if card_meta["verified"] and (
+                    is_greenlight != ((key[0], person_key) in card_meta["greenlight"])
+                    or is_fast != ((key[0], person_key) in card_meta["fast_single"])):
                 invalid.append(j)
                 continue
             actual[key] += 1
             if is_greenlight:
                 greenlight += 1
+            elif is_fast:
+                fast_single += 1
             else:
                 double_blind += 1
         missing = sorted(k for k in expected if actual[k] != 1)
         checks["逐标签复核"] = {"唯一匹配项": sum(n == 1 for n in actual.values()),
                               "双盲复核项": double_blind, "绿通单判审计项": greenlight,
+                              "快速模式初判项": fast_single,
                               "未匹配或重复项": counts["标签项"] - sum(n == 1 for n in actual.values()),
                               "缺口样例": missing if details else missing[:3],
                               "无效索引条数": len(invalid), "无效索引序号": invalid if details else invalid[:3]}
@@ -377,14 +390,17 @@ if __name__ == "__main__":
     parser.add_argument("--vocab", type=Path, default=VOCAB)
     parser.add_argument("--snapshot", type=Path)
     parser.add_argument("--details", action="store_true")
-    parser.add_argument("--gate", action="store_true", help="仅岗位或单位线索写入标签，或快照有逐项或排序未决时返回非零状态")
+    parser.add_argument("--gate", action="store_true", help="仅岗位或单位线索写入标签，或快照有逐项或排序未决、或含未经双盲的快速模式初判项时返回非零状态")
+    parser.add_argument("--allow-fast", action="store_true", help="配合 --gate 放行单会话快速模式（初判候选版）标签，仍阻断其余结构与依据异常")
     args = parser.parse_args()
     if args.snapshot and not args.snapshot.is_dir():
         parser.error("快照目录不存在")
     result = audit(args.csv, args.vocab, args.snapshot, args.details)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     index = result["快照检查"]["逐标签复核"]
-    if args.gate and (isinstance(index,dict) and (index["未匹配或重复项"] or index["无效索引条数"]) or
+    fast_blocked = isinstance(index, dict) and not args.allow_fast and index.get("快速模式初判项")
+    if args.gate and (isinstance(index, dict) and (index["未匹配或重复项"] or index["无效索引条数"]) or
+                      fast_blocked or
                       result["快照检查"].get("排序待裁决人数") or
                       result["快照检查"].get("逐项未决人数") or
                       "标签数量、重复或词表异常" in result["异常线索"] or

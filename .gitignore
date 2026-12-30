@@ -1,8 +1,14 @@
 *
 !/.gitignore
 !/*.md
+!/LICENSE
 !/labels.csv
 !/requirements.txt
 !/*.py
 !/work/
 !/work/*.py
+!/examples/
+!/examples/*.json
+!/.github/
+!/.github/workflows/
+!/.github/workflows/*.yml

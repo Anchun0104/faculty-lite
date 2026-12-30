@@ -1,5 +1,6 @@
 """Faculty Lite 2.0. Read reviewed public HTML links or replay local snapshots."""
 import argparse
+import base64
 import codecs
 import hashlib
 import json
@@ -85,6 +86,17 @@ VOID_TAGS = set('area base br col embed hr img input link meta param source trac
 HEADINGS = set('h1 h2 h3 h4 h5 h6'.split())
 BLOCK_TAGS = HEADINGS | set('address article aside blockquote br dd div dl dt figcaption figure li main ol p section table td th tr ul'.split())
 REGION = re.compile(r'\b(?:research|biograph(?:y|ical)|bio|interests?|expertise|projects?|publications?|scholarship)\b', re.I)
+RESEARCH_STMT = re.compile(
+    r'\b(?:research\s+(?:focuses?|interests?|areas?|includes?|lies?|examines?|investigates?|explores?|aims?|centers?|spans?|agenda|program)|'
+    r'specializes?\s+in|work\s+(?:focuses?|examines?|investigates?|develops?)|'
+    r'develops?\s+(?:novel|new|algorithms?|methods?|models?|frameworks?|systems?))\b|'
+    r'研究方向|研究兴趣|主要研究|长期从事.{0,16}研究',
+    re.I,
+)
+LINK_STUB = re.compile(
+    r'^(?:(?:view|see)\s+(?:all\s+|more\s+on\s+)?(?:publications?|personal\s+site(?:\s+for\s+more\s+on\s+publications?)?|google\s+scholar|cv|website)\.?|select)$',
+    re.I,
+)
 UNRELATED = re.compile(r'^(?:courses?|teaching|team|colleagues?|related|recommended|contact|news)(?:\s|:|$)', re.I)
 NONRESEARCH = re.compile(r'^(?:(?:academic|administrative|professional) appointments?|professional education|boards|program affiliations|links|advisees)(?:\s|,|:|$)', re.I)
 PERSON_FIELD = re.compile(r'(?:person|profile|biograph|directory|faculty|staff|name)',re.I)
@@ -170,17 +182,52 @@ def unique_emails(items):
     return list(seen.values())
 
 
+def decode_attr_email(node):
+    for u_attr, d_attr in (('data-u', 'data-d'), ('data-user', 'data-domain')):
+        u_raw = (node.get(u_attr) or '').strip()
+        d_raw = (node.get(d_attr) or '').strip()
+        if not u_raw or not d_raw:
+            continue
+        plain = f'{u_raw}@{d_raw}'
+        if is_valid_email(plain):
+            return plain
+        try:
+            u_dec = base64.b64decode(u_raw, validate=True).decode('utf-8').strip()
+            d_dec = base64.b64decode(d_raw, validate=True).decode('utf-8').strip()
+            candidate = f'{u_dec}@{d_dec}'
+            if is_valid_email(candidate):
+                return candidate
+        except (ValueError, UnicodeDecodeError):
+            continue
+    return ''
+
+
+def _explicit_emails(node, scoped=False, exclude_pattern=CONTACT_UNRELATED):
+    found = []
+    href = node.get('href', '')
+    if node.tag == 'a' and href.lower().startswith('mailto:'):
+        found.append(href[7:].split('?')[0])
+    if node.get('data-cfemail'):
+        decoded = decode_cfemail(node.get('data-cfemail', ''))
+        if decoded:
+            found.append(decoded)
+    attr_email = decode_attr_email(node)
+    if attr_email:
+        found.append(attr_email)
+    excluded = 7
+    for child in node:
+        if scoped and child.tag in HEADINGS:
+            rank = int(child.tag[1])
+            if rank <= excluded:
+                excluded = rank if exclude_pattern.match(content(child)) else 7
+        if excluded < 7:
+            continue
+        found.extend(_explicit_emails(child, scoped=scoped, exclude_pattern=exclude_pattern))
+    return found
+
+
 def node_emails(node, scoped=False):
-    explicit = []
-    for elem in node.iter():
-        href = elem.get('href', '')
-        if elem.tag == 'a' and href.lower().startswith('mailto:'):
-            explicit.append(href[7:].split('?')[0])
-        if elem.get('data-cfemail'):
-            decoded = decode_cfemail(elem.get('data-cfemail', ''))
-            if decoded:
-                explicit.append(decoded)
-    explicit = unique_emails(explicit)
+    explicit = unique_emails(_explicit_emails(node, scoped=scoped, exclude_pattern=CONTACT_UNRELATED))
     if scoped and explicit:
         return explicit
     scan_text = content(node, evidence=scoped, exclude_pattern=CONTACT_UNRELATED)
@@ -618,8 +665,13 @@ def extract(body, base, pattern, template=None, detail=False, source_format='htm
                      or any(child is not original and child in scopes for child in node.iter()))
         passages = []
         for scope in scoped:
-            _, extracts = sections(scope, bool(body_selector))
-            passages.extend(extracts or ([content(scope)] if body_selector and not len(scope) and content(scope) else []))
+            full_paras, extracts = sections(scope, bool(body_selector))
+            if detail and not body_selector:
+                bio_hits = [p for p in full_paras if RESEARCH_STMT.search(p)]
+                cleaned_extracts = [p for p in extracts if not LINK_STUB.fullmatch(p.strip())]
+                passages.extend([*bio_hits, *cleaned_extracts])
+            else:
+                passages.extend(extracts or ([content(scope)] if body_selector and not len(scope) and content(scope) else []))
         value = content(node,True) if not body_selector else clean(' '.join(content(s,True) for s in scoped))
         if node in rich_titles and node.tag in ('strong','b') and title:
             value = clean(f'{value} {title}')
@@ -746,7 +798,7 @@ def decompress_body(raw, content_encoding, limit=16_000_000):
             except zlib.error:
                 continue
         raise ValueError('invalid deflate stream')
-    return raw
+    raise ValueError(f'unsupported content-encoding: {ce}')
 
 
 class ReviewRedirect(HTTPRedirectHandler):
@@ -814,7 +866,7 @@ class RequestHistory:
             self.host_forbidden[host] += 1
             if self.host_ok[host] == 0 or self.host_forbidden[host] >= self.max_host_403:
                 self.pauses[host]=float('inf')
-        if entry.get('input') and entry.get('sha256'):
+        if entry.get('input') and entry.get('sha256') and not entry.get('restriction'):
             self.cache[url]=entry
         if entry.get('page_signature') and entry.get('state')!='疑似重复分页':
             self.seen.setdefault(entry['page_signature'],url)
@@ -843,7 +895,7 @@ class RequestHistory:
 
 
 def run(args, urls, history=None):
-    urls = list(dict.fromkeys(url.split('#',1)[0] for url in urls))
+    urls = list(dict.fromkeys(u for url in urls if (u := url.split('#', 1)[0].strip())))
     folder = args.out
     folder.mkdir(parents=True, exist_ok=True)
     index = folder/'index.jsonl'
@@ -899,10 +951,11 @@ def run(args, urls, history=None):
                 with state_lock:
                     access = history.access(url,getattr(args,'retry_failed',False),args.offline)
                     host_last = history.host_last.get(host, 0)
+                    last_mono = host_mono.get(host, 0)
                 if access not in ('可以继续访问','可重试失败'):
                     meta.update(state='未请求',reason=access)
                     return
-                wait = max(0, host_mono.get(host, 0) + delay - time.monotonic(), host_last + delay - time.time())
+                wait = max(0, last_mono + delay - time.monotonic(), host_last + delay - time.time())
                 if wait > 0:
                     time.sleep(wait)
                 meta.update(requested=True,attempted_at=datetime.now(timezone.utc).isoformat())
@@ -928,7 +981,8 @@ def run(args, urls, history=None):
                             explicit_override=override, source_format=meta['source_format'],
                         )
                 finally:
-                    host_mono[host] = time.monotonic()
+                    with state_lock:
+                        host_mono[host] = time.monotonic()
                     meta['request_finished']=time.time()
                 key = sha(raw)
             meta.update(sha256=key,input=old['input'] if meta.get('cached')
@@ -1071,7 +1125,7 @@ def main():
             parser.error('--fetched-at requires local input and timezone')
         args.fetched_at = args.fetched_at.isoformat()
     lines=args.list.read_text(encoding='utf-8-sig').splitlines() if args.list else [args.url]
-    urls=list(dict.fromkeys(v.strip().split('#')[0] for v in lines if v.strip()))
+    urls=list(dict.fromkeys(u for v in lines if (u := v.split('#', 1)[0].strip())))
     if not urls:
         parser.error('empty input')
     return run(args,urls)

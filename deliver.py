@@ -3,12 +3,13 @@ import argparse
 import csv
 import json
 import re
+import sys
 from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
-from review import ORDER_PENDING, classify, load, packets, quote_in_text, require, write
+from review import ORDER_PENDING, ValidationError, classify, load, packets, quote_in_text, require, write
 from work.scholar_audit import RULES, VOCAB, audit, columns, digest, read_table
 
 GENERIC_TITLES = {'faculty', 'academic staff', 'research staff', 'staff', 'academic personnel', 'people'}
@@ -40,7 +41,7 @@ def change_meta(roster, key, field):
     return entry
 
 
-def assemble(root, vocab):
+def assemble(root, vocab, fast=False):
     roster = load(root/'roster.json')
     batch = packets(root,roster,vocab)
     table = read_table(vocab)
@@ -67,9 +68,11 @@ def assemble(root, vocab):
         entry = sources[0]
         actual_title = resolve_title(p, sources)
         peer = second.get(key)
-        items, pending = classify(packet,first[key],peer,labels,orders.get(key),judgments.get(key))
+        items, pending = classify(packet,first[key],peer,labels,orders.get(key),judgments.get(key),fast=fast)
         card = (dict(packet=packet,decision=first[key],review=peer,pending=pending)
                 if peer is not None else dict(packet=packet,decision=first[key],pending=pending))
+        if fast and peer is None:
+            card['mode'] = 'fast_candidate'
         if key in judgments:
             card['adjudication'] = judgments[key]
         if p.get('identity_pending'):
@@ -83,7 +86,12 @@ def assemble(root, vocab):
             card['unranked'] = sorted(v['label'] for v in items)
             items = []
         basis, urls = [], []
-        review_ref = ('review.json#'+key) if peer is not None else ('tiered_greenlight#'+key)
+        if peer is not None:
+            review_ref = 'review.json#'+key
+        elif fast:
+            review_ref = 'fast_single_pass#'+key
+        else:
+            review_ref = 'tiered_greenlight#'+key
         for v in items:
             e = sources[v['source']]
             url = e['source_url']
@@ -107,6 +115,12 @@ def assemble(root, vocab):
         for field,missing in [('邮箱',not email),('职称',not actual_title),
                               ('学科方向',not items and 'unranked' not in card and 'unresolved' not in card)]:
             if missing:
+                if field == '学科方向' and field not in gaps and key in judgments:
+                    rejected = [f"{t}（{d['reason']}）" for t, d in judgments[key]['items'].items()
+                                if d.get('result') == '拒绝']
+                    if rejected:
+                        pending.append('学科方向 独立裁决拒绝全部候选：' + '；'.join(rejected))
+                        continue
                 require(field in gaps, f'人员 {key} 缺少 gaps[{field}] 说明')
                 pending.append(field+' '+gaps[field])
         if actual_title and actual_title.strip().casefold() in GENERIC_TITLES and '职称' in gaps:
@@ -136,7 +150,7 @@ def safe(rows):
                 require(len(value)<=32767 and not value.lstrip().startswith(('=','+','-','@')), '公式风险或单元格过长')
 
 
-def workbook(path, rows, issues, roster, table, vocab, changes):
+def workbook(path, rows, issues, roster, table, vocab, changes, fast=False):
     from openpyxl import Workbook, load_workbook
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
@@ -171,9 +185,11 @@ def workbook(path, rows, issues, roster, table, vocab, changes):
     sheet('覆盖说明',['单位','入口','状态','数量','排除范围','缺口'],roster['coverage'],[24,48,24,14,32,40])
     sheet('待核查清单',['人员键','姓名','问题及原因','已查渠道及线索','核查日','下一步'],
           issues or [['','无记录']],[20,22,44,42,16,32])
+    classify_note = ('单会话快速模式（初判候选版，已过单判原文与语境硬门槛，未经独立双盲复核）'
+                     if fast else '按主线逐项复核，完整依据见本地证据卡')
     sheet('来源与规则',['项目','说明'],[['学校',roster['school']],['官方入口',rows[0][17]],
           ['规则 SHA256',digest(RULES)],['词表 SHA256',digest(vocab)],['收录','核实当前教学或研究职责'],
-          ['邮箱','本人公开地址'],['分类','按主线逐项复核，完整依据见本地证据卡'],
+          ['邮箱','本人公开地址'],['分类',classify_note],
           ['日期','首次采集及实际核查日期'],['范围',roster['scope']]],[22,75])
     bound = max(10000, len(rows) + 1000)
     high_mid_formula = (
@@ -186,8 +202,10 @@ def workbook(path, rows, issues, roster, table, vocab, changes):
                '至少一项高中置信度':high_mid_formula,
                **{v:f'COUNTIF(学者信息!O:O,"{v}")' for v in ('高','中','低','待核查')},
                '90%目标人数':'ROUNDUP(B2*0.9,0)'}
+    boundary_note = ('单会话快速模式（初判候选版），未经独立双盲复核，不得作为正式验收交付'
+                     if fast else '非空率不代表有效填充率，须另核语义及覆盖')
     summary = sheet('汇总',['指标','值'],[[name] for name in metrics]+[['待核查人数（导出时）',len({r[0] for r in issues})],
-                    ['访问失败情况',roster['failures']],['验收边界','非空率不代表有效填充率，须另核语义及覆盖']],[30,48])
+                    ['访问失败情况',roster['failures']],['验收边界',boundary_note]],[30,48])
     for i,formula in enumerate(metrics.values(),2):
         summary.cell(i,2,'='+formula)
         if i in (3,4,5):
@@ -204,9 +222,9 @@ def workbook(path, rows, issues, roster, table, vocab, changes):
         check.close()
 
 
-def verify(root, out, vocab=VOCAB):
+def verify(root, out, vocab=VOCAB, fast=False):
     from openpyxl import load_workbook
-    rows,reviews,issues,cards,roster,table = assemble(root,vocab)
+    rows,reviews,issues,cards,roster,table = assemble(root,vocab,fast=fast)
     require(not any('unranked' in card for card in cards.values()), '尚有排序待裁决，禁止发布')
     csvs = [p for p in out.glob('*.csv') if p.with_suffix('.xlsx').is_file()] or list(out.glob('*.csv'))
     require(len(csvs) == 1, '输出目录主表 CSV 不唯一或缺失')
@@ -222,12 +240,13 @@ def verify(root, out, vocab=VOCAB):
     finally:
         book.close()
     return dict(rows=len(rows),labels=len(reviews),pending=len(issues),
-                unresolved=sum('unresolved' in c for c in cards.values()))
+                unresolved=sum('unresolved' in c for c in cards.values()),
+                mode='fast_candidate' if fast else 'standard')
 
 
-def deliver(root, out, vocab=VOCAB, previous=None):
+def deliver(root, out, vocab=VOCAB, previous=None, fast=False):
     start=perf_counter()
-    rows,reviews,issues,cards,roster,table = assemble(root,vocab)
+    rows,reviews,issues,cards,roster,table = assemble(root,vocab,fast=fast)
     safe(rows)
     changes=None
     if previous:
@@ -240,7 +259,14 @@ def deliver(root, out, vocab=VOCAB, previous=None):
             for field,a,b in zip(columns(),before,after,strict=True):
                 if a!=b:
                     changes.append([key,roster['school'],field,a,b,*change_meta(roster,key,field)])
-    rev_tag = (roster.get('revision_tag','学科复核').strip() + '_') if previous else ''
+    if previous:
+        base_tag = roster.get('revision_tag','学科复核').strip()
+        rev_tag = (base_tag + ('_初判候选_' if fast and '初判候选' not in base_tag else '_'))
+    elif fast:
+        custom_tag = roster.get('revision_tag','').strip()
+        rev_tag = (custom_tag + '_') if custom_tag else '初判候选_'
+    else:
+        rev_tag = ''
     suffix = ('_' + roster['version_suffix'].strip().lstrip('_')) if roster.get('version_suffix','').strip() else ''
     name=roster['school']+'_学者信息库_'+rev_tag+date.today().isoformat()+suffix
     require(not re.search(r'[\\/:*?"<>|]',name),'学校名包含非法路径字符')
@@ -262,8 +288,9 @@ def deliver(root, out, vocab=VOCAB, previous=None):
                 not any(report[k]['标签数'] for k in ('仅岗位依据','仅单位线索')), '复核索引或依据异常')
         blocking=set(report['异常线索'])-{'职称空白或泛称'}
         require(not blocking, '主表异常 '+str(blocking))
-        workbook(path.with_suffix('.xlsx'),rows,issues,roster,table,vocab,changes)
+        workbook(path.with_suffix('.xlsx'),rows,issues,roster,table,vocab,changes,fast=fast)
         report['导出秒']=perf_counter()-start
+        report['模式']='fast_candidate' if fast else 'standard'
         write(stage/'audit.json',report)
         stage.rename(out)
     return report
@@ -274,12 +301,17 @@ if __name__=='__main__':
     parser.add_argument('root',type=Path)
     parser.add_argument('out',type=Path)
     parser.add_argument('--verify',action='store_true')
+    parser.add_argument('--fast',action='store_true',help='单会话快速模式：导出/核验初判候选版（未经独立双盲复核，文件名与汇总显式标注）')
     parser.add_argument('--previous',type=Path)
     parser.add_argument('--vocab',type=Path,default=VOCAB)
     args=parser.parse_args()
-    if args.verify:
-        check=verify(args.root,args.out,args.vocab)
-        print(check)
-        raise SystemExit(3 if check['unresolved'] else 0)
-    result=deliver(args.root,args.out,args.vocab,args.previous)
-    print(json.dumps({k:result[k] for k in ('数据行','标签项','非空占比','异常线索','重复线索')},ensure_ascii=False))
+    try:
+        if args.verify:
+            check=verify(args.root,args.out,args.vocab,fast=args.fast)
+            print(check)
+            raise SystemExit(3 if check['unresolved'] else 0)
+        result=deliver(args.root,args.out,args.vocab,args.previous,fast=args.fast)
+        print(json.dumps({k:result[k] for k in ('模式','数据行','标签项','非空占比','异常线索','重复线索')},ensure_ascii=False))
+    except (ValidationError, ValueError, FileExistsError, FileNotFoundError) as exc:
+        print(f'错误：{exc}', file=sys.stderr)
+        raise SystemExit(2)

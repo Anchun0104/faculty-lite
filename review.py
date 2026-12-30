@@ -1,8 +1,10 @@
 """Build blind packets and join two independent assessments to verified local sources."""
 import json
 import re
+import sys
 import unicodedata
 from collections import defaultdict
+from datetime import date
 from functools import lru_cache
 from pathlib import Path
 
@@ -47,6 +49,9 @@ DOTTED_SUFFIX_RE = re.compile(
     re.I,
 )
 COMMA_UPPER_SUFFIX_RE = re.compile(r',\s*(?:MD|JD|MA|BA)$')
+CJK_SUFFIX_RE = re.compile(
+    r'(?:[\s,，·]+|(?:(?<=[\u4e00-\u9fff])))(?:讲席教授|特聘教授|荣休教授|名誉教授|客座教授|兼职教授|副教授|助理教授|教授|副研究员|助理研究员|研究员|副教授|讲师|院士|博士)+$'
+)
 NON_RESEARCH_HINT = re.compile(
     r'\b(?:ph\.?d\.?|m\.?sc\.?|b\.?sc\.?|bachelor|master|doctoral|dissertation|thesis|teaches|teaching|courses?\s+(?:in|on)|'
     r'professor\s+of|department\s+of|school\s+of|faculty\s+of|team\s+(?:with|has)\s+expertise|award|prize|fellowship|'
@@ -75,6 +80,9 @@ def strip_affixes(name):
             head = cur[:m.start()].strip()
             if head and not (len(head.split()) == 1 and head.isupper()):
                 cur = head.strip(' ,;')
+        cjk_stripped = CJK_SUFFIX_RE.sub('', cur).strip(' ,;，·')
+        if cjk_stripped:
+            cur = cjk_stripped
     return cur
 
 
@@ -258,7 +266,30 @@ def packet_spans(packet):
     return spans
 
 
-def expand_span_item(raw_item, spans):
+CJK_CHAR_RE = re.compile(r'[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]')
+
+
+def _join_span_texts(parts, source_text=None):
+    if len(parts) == 1:
+        return parts[0]
+    spaced = ' '.join(parts)
+    if source_text is not None:
+        if quote_in_text(spaced, source_text):
+            return spaced
+        tight = ''.join(parts)
+        if quote_in_text(tight, source_text):
+            return tight
+        return spaced
+    out = [parts[0]]
+    for part in parts[1:]:
+        prev_ch = out[-1][-1] if out[-1] else ''
+        next_ch = part[0] if part else ''
+        sep = '' if (CJK_CHAR_RE.match(prev_ch) and CJK_CHAR_RE.match(next_ch)) else ' '
+        out.append(sep + part)
+    return ''.join(out)
+
+
+def expand_span_item(raw_item, spans, evidence=None):
     if not isinstance(raw_item, dict) or ('span' not in raw_item and 'spans' not in raw_item):
         return raw_item
     idxs = [raw_item['span']] if 'span' in raw_item else raw_item['spans']
@@ -266,7 +297,8 @@ def expand_span_item(raw_item, spans):
             '句索引越界或无效')
     src = spans[idxs[0]][0]
     require(all(spans[x][0] == src for x in idxs), '跨来源句索引须分开引用')
-    quote = ' '.join(spans[x][1] for x in idxs)
+    source_text = evidence[src]['text'] if evidence and 0 <= src < len(evidence) else None
+    quote = _join_span_texts([spans[x][1] for x in idxs], source_text)
     item = dict(raw_item)
     item.setdefault('source', src)
     item.setdefault('quote', quote)
@@ -358,9 +390,10 @@ def validate_single_check(check, label, scope, packet, contributions, side_key):
     return claim, risks
 
 
-def classify(packet, first, second, labels, ruling=None, adjudication=None):
+def classify(packet, first, second, labels, ruling=None, adjudication=None, fast=False, strict_greenlight=False):
     accepted, pending = [], []
     spans = packet_spans(packet)
+    evidence = packet['evidence']
     if second is None:
         require(adjudication is None and ruling is None, '单判记录不能直接附裁决')
         require(isinstance(first, dict) and first.get('token')==packet['token']
@@ -376,24 +409,40 @@ def classify(packet, first, second, labels, ruling=None, adjudication=None):
                 pending.append(f'初判第{i+1}项标签无效或重复')
             else:
                 try:
-                    valid[tag] = expand_span_item(raw_items[i], spans)
+                    valid[tag] = expand_span_item(raw_items[i], spans, evidence)
                 except ValidationError as exc:
                     pending.append(f'{tag} {exc}')
+        if fast:
+            contributions = defaultdict(set)
+            for label, item in valid.items():
+                try:
+                    claim, risks = validate_single_check(item, label, valid, packet, contributions, 'decision')
+                    if risks:
+                        require(isinstance(item.get('context'), str) and item['context'].strip(),
+                                '需语境复核：' + '、'.join(sorted(risks)))
+                    contributions['decision'].add(claim)
+                    accepted.append(item)
+                except ValidationError as exc:
+                    pending.append(f'{label} {exc}')
+            return accepted, pending
         if pending or not valid:
             return [], pending
-        if len(valid) > 1:
+        if strict_greenlight and len(valid) > 1:
             return [], ['多方向记录须独立双盲复核']
-        label, item = next(iter(valid.items()))
         contributions = defaultdict(set)
-        try:
-            _, risks = validate_single_check(item, label, valid, packet, contributions, 'decision')
-        except ValidationError as exc:
-            return [], [f'{label} {exc}']
-        if item['level'] != '高' or item['kind'] not in ('本人研究陈述', '个人研究字段'):
-            return [], [f'{label} 中低置信度或项目成果记录须独立双盲复核']
-        if risks or NON_RESEARCH_HINT.search(item['quote']):
-            return [], [f'{label} 存在语境或干扰线索，须独立双盲复核']
-        return [item], []
+        greenlight_items = []
+        for label, item in valid.items():
+            try:
+                claim, risks = validate_single_check(item, label, valid, packet, contributions, 'decision')
+            except ValidationError as exc:
+                return [], [f'{label} {exc}']
+            if item['level'] != '高' or item['kind'] not in ('本人研究陈述', '个人研究字段'):
+                return [], [f'{label} 中低置信度或项目成果记录须独立双盲复核']
+            if risks or NON_RESEARCH_HINT.search(item['quote']):
+                return [], [f'{label} 存在语境或干扰线索，须独立双盲复核']
+            contributions['decision'].add(claim)
+            greenlight_items.append(item)
+        return greenlight_items, []
 
     sides = []
     for side,record in zip(('初判','复核'),(first,second)):
@@ -408,7 +457,7 @@ def classify(packet, first, second, labels, ruling=None, adjudication=None):
                 pending.append(f'{side}第{i+1}项标签无效或重复')
             else:
                 try:
-                    valid[tag] = expand_span_item(items[i], spans)
+                    valid[tag] = expand_span_item(items[i], spans, evidence)
                 except ValidationError as exc:
                     pending.append(f'{tag} {exc}')
         sides.append(valid)
@@ -432,7 +481,7 @@ def classify(packet, first, second, labels, ruling=None, adjudication=None):
         if label not in candidates or 'discovery' in d:
             discovery = d['discovery']
             author = discovery['author'].strip().casefold()
-            disc_item = expand_span_item(discovery['item'], spans)
+            disc_item = expand_span_item(discovery['item'], spans, evidence)
             require(author and author not in authors and author!=judge and disc_item['label']==label
                     and d['discovery_token']==fingerprint(discovery),
                     '新增方向须独立提出并复核')
@@ -464,8 +513,9 @@ def classify(packet, first, second, labels, ruling=None, adjudication=None):
                 require(label in other, '复核缺失')
                 item,peer = proposed[label],other[label]
                 require(peer.get('level')==item.get('level'), '等级不一致或无效')
-                require(item.get('source')==peer.get('source'), '证据来源不同，须裁决')
                 checks = [('decision',item),('review',peer)]
+                if item.get('source') == 0 and isinstance(peer.get('source'), int) and peer['source'] > 0:
+                    item = peer
             claims = []
             risks = set()
             for i,check in checks:
@@ -510,11 +560,11 @@ def classify(packet, first, second, labels, ruling=None, adjudication=None):
     return accepted,pending
 
 
-def needs_double_review(packet, first_record, labels):
+def needs_double_review(packet, first_record, labels, strict=False):
     if not first_record:
         return True
     try:
-        accepted, pending = classify(packet, first_record, None, labels)
+        accepted, pending = classify(packet, first_record, None, labels, strict_greenlight=strict)
     except ValidationError as exc:
         key = packet.get('key', '')
         raise ValidationError(f'{key}: {exc}' if key else str(exc)) from exc
@@ -525,7 +575,8 @@ def reuse(batch, cards, approved, labels):
     reused = {}
     for key,packet in batch.items():
         card = cards.get(key)
-        if (not card or 'decision' not in card or card['packet'] != packet or card['pending']
+        if (not card or 'decision' not in card or card.get('mode') == 'fast_candidate'
+                or card['packet'] != packet or card['pending']
                 or 'unranked' in card or 'unresolved' in card):
             continue
         if approved.get(key) != fingerprint(card):
@@ -536,6 +587,205 @@ def reuse(batch, cards, approved, labels):
     return reused
 
 
+def _slug(text):
+    folded = ''.join(ch for ch in unicodedata.normalize('NFKD', text or '') if not unicodedata.combining(ch))
+    parts = re.findall(r'[a-zA-Z0-9\u4e00-\u9fff]+', folded.casefold())
+    return '_'.join(parts)[:32] or 'person'
+
+
+def init_roster(folder, school='', standard='2.0'):
+    index_path = folder / 'index.jsonl'
+    require(index_path.is_file(), '快照目录缺少 index.jsonl')
+    latest = {}
+    for line in index_path.read_text(encoding='utf-8-sig').splitlines():
+        if not line.strip():
+            continue
+        item = json.loads(line)
+        url = item.get('url')
+        if url and item.get('file') and item.get('state') != '疑似重复分页':
+            latest[url] = item
+    people, coverage, skipped = [], [], 0
+    today = date.today().isoformat()
+    for meta in latest.values():
+        file = meta['file']
+        require(re.fullmatch(r'[0-9a-f]{64}\.json', file), '解析快照文件名异常')
+        raw = (folder / file).read_bytes()
+        require(sha(raw) + '.json' == file, '解析快照哈希不符')
+        page = json.loads(raw.decode('utf-8-sig'))
+        fetched = (meta.get('fetched_at') or '')[:10]
+        try:
+            date.fromisoformat(fetched)
+        except ValueError:
+            fetched = today
+        kept_here = 0
+        for block in page.get('people', []):
+            if block.get('state') != '候选':
+                skipped += 1
+                continue
+            kept_here += 1
+            raw_name = block.get('name', '').strip()
+            clean_name = strip_affixes(raw_name) or raw_name
+            key = f'p{len(people) + 1:03d}_{_slug(clean_name)}'
+            mailto = block.get('mailto') or []
+            email = mailto[0] if len(mailto) == 1 else ''
+            entry = {
+                'key': key,
+                'name': clean_name,
+                'type': '教师',
+                'unit': '<请核实并填写学院名称>',
+                'department': '',
+                'identity': f"核对官方页面 {meta['final_url']} block {block['block']}",
+                'email': email,
+                'email_status': '官方明确公开' if email else '已读页面未公开',
+                'first': fetched,
+                'checked': fetched,
+                'channels': meta['final_url'],
+                'next': '核对身份、单位与缺失字段后冻结名册',
+                'sources': [{
+                    'file': file,
+                    'block': block['block'],
+                    'match': f"name={raw_name}; url={meta['final_url']}",
+                }],
+            }
+            if clean_name != raw_name:
+                entry['raw_name'] = raw_name
+            if meta.get('detail'):
+                entry['home'] = meta['final_url']
+            gaps = {}
+            if not email:
+                gaps['邮箱'] = '首轮采集未提取到本人公开邮箱，待核查'
+            if not (block.get('title') or '').strip():
+                gaps['职称'] = '首轮采集未提取到具体职称，待核查'
+            if gaps:
+                entry['gaps'] = gaps
+            people.append(entry)
+        coverage.append([
+            '<请填写单位>',
+            meta['final_url'],
+            meta.get('state', ''),
+            kept_here,
+            '待核实排除范围',
+            f'非候选块 {sum(b.get("state") != "候选" for b in page.get("people", []))} 条待核'
+            if any(b.get('state') != '候选' for b in page.get('people', [])) else '无',
+        ])
+    draft = {
+        'school': school.strip() or '<请填写学校英文名称>',
+        'standard': standard,
+        'scope': '<请填写实际采集范围>',
+        'failures': '无',
+        'coverage': coverage,
+        'people': people,
+    }
+    out = folder / 'roster.draft.json'
+    write(out, draft)
+    return dict(draft=str(out), files=len(latest), people=len(people), skipped_blocks=skipped)
+
+
+def merge_reused(folder):
+    reused_path = folder / 'reused.json'
+    require(reused_path.is_file(), '缺少 reused.json')
+    reused = load(reused_path)
+    require(isinstance(reused, dict), 'reused.json 格式须为对象')
+    targets = ('decision', 'review', 'adjudication', 'order')
+    existing = {}
+    additions = {name: {} for name in targets}
+    for name in targets:
+        path = folder / f'{name}.json'
+        data = load(path) if path.is_file() else {}
+        require(isinstance(data, dict), f'{name}.json 格式须为对象')
+        existing[name] = data
+    for key, bundle in reused.items():
+        require(isinstance(bundle, dict), f'reused.json 中 {key} 格式异常')
+        for name in targets:
+            if name in bundle:
+                require(key not in existing[name], f'{name}.json 已存在键 {key}，禁止覆盖')
+                additions[name][key] = bundle[name]
+    merged_counts = {}
+    for name in targets:
+        if additions[name]:
+            combined = {**existing[name], **additions[name]}
+            path = folder / f'{name}.json'
+            tmp = folder / f'.{name}.json.tmp'
+            tmp.write_text(json.dumps(combined, ensure_ascii=False, indent=2), encoding='utf8')
+            tmp.replace(path)
+        merged_counts[name] = len(additions[name])
+    return merged_counts
+
+
+def approve_stage(stage, keys=None, vocab=VOCAB):
+    from work.scholar_audit import read_table
+    cards_path = stage / 'cards.json'
+    require(cards_path.is_file(), '阶段目录缺少 cards.json')
+    cards = load(cards_path)
+    require(isinstance(cards, dict), 'cards.json 格式异常')
+    table = read_table(vocab)
+    labels = {r[table[0].index('专业方向')] for r in table[1:]}
+    target_keys = list(cards.keys()) if keys is None else list(keys)
+    approved = {}
+    for key in target_keys:
+        require(key in cards, f'cards.json 中不存在人员键 {key}')
+        card = cards[key]
+        eligible = (
+            card.get('mode') != 'fast_candidate'
+            and 'decision' in card
+            and not card.get('pending')
+            and 'unranked' not in card
+            and 'unresolved' not in card
+        )
+        if eligible:
+            items, pending = classify(
+                card['packet'], card['decision'], card.get('review'),
+                labels, card.get('order'), card.get('adjudication'),
+            )
+            eligible = bool(items) and not pending and all(v['level'] != '低' for v in items)
+        if not eligible:
+            if keys is not None:
+                raise ValidationError(f'人员 {key} 未通过独立验收复用门槛（快速模式、未决、空白或低置信度不可登记）')
+            continue
+        approved[key] = fingerprint(card)
+    out = stage / 'approved.json'
+    write(out, approved)
+    return dict(approved=len(approved), total=len(target_keys), path=str(out))
+
+
+def write_shards(folder, data, prefix, shard_size):
+    require(type(shard_size) is int and shard_size >= 1, '--shard 须为正整数')
+    shard_dir = folder / 'shards'
+    shard_dir.mkdir(parents=True, exist_ok=True)
+    items = list(data.items())
+    paths = []
+    for idx in range(0, len(items), shard_size):
+        chunk = dict(items[idx:idx + shard_size])
+        path = shard_dir / f'{prefix}_{len(paths) + 1:02d}.json'
+        write(path, chunk)
+        paths.append(str(path))
+    return paths
+
+
+def merge_parts(folder, target_name):
+    require(target_name in ('decision', 'review', 'adjudication', 'order'),
+            '合并目标须为 decision、review、adjudication 或 order')
+    shard_dir = folder / 'shards'
+    require(shard_dir.is_dir(), '缺少 shards 目录')
+    part_files = sorted(shard_dir.glob(f'{target_name}_*.json'))
+    require(part_files, f'shards 目录下未找到 {target_name}_*.json 分片文件')
+    dest = folder / f'{target_name}.json'
+    combined = load(dest) if dest.is_file() else {}
+    require(isinstance(combined, dict), f'{target_name}.json 格式须为对象')
+    added = 0
+    for part in part_files:
+        chunk = load(part)
+        require(isinstance(chunk, dict), f'{part.name} 格式须为对象')
+        for key, value in chunk.items():
+            require(key not in combined, f'分片 {part.name} 中存在重复键 {key}，禁止覆盖')
+            combined[key] = value
+            added += 1
+    tmp = folder / f'.{target_name}.json.tmp'
+    tmp.write_text(json.dumps(combined, ensure_ascii=False, indent=2), encoding='utf8')
+    tmp.replace(dest)
+    return dict(target=str(dest), shards=len(part_files), added=added, total=len(combined))
+
+
 if __name__=='__main__':
     import argparse
     from work.scholar_audit import read_table
@@ -543,23 +793,55 @@ if __name__=='__main__':
     parser.add_argument('folder',type=Path)
     parser.add_argument('--vocab',type=Path,default=VOCAB)
     parser.add_argument('--compact',action='store_true')
-    parser.add_argument('--needs-review',action='store_true',help='筛出未通过单判绿通、需进入独立双盲复核的盲包')
+    parser.add_argument('--needs-review',action='store_true',help='筛出未通过精准风险绿通、需进入独立双盲复核的盲包')
+    parser.add_argument('--strict-review',action='store_true',help='配合 --needs-review 使用最严单向绿通（所有多方向均强制进入双盲复核）')
+    parser.add_argument('--shard',type=int,help='按每片最多 N 人将盲包拆入 SNAP/shards/，便于大校并行处理')
+    parser.add_argument('--merge-parts',choices=('decision','review','adjudication','order'),help='将 SNAP/shards/<name>_*.json 安全合并至 SNAP/<name>.json（禁止覆盖重名键）')
     parser.add_argument('--reuse',type=Path,help='已独立验收的阶段目录，含 approved.json')
+    parser.add_argument('--init-roster',action='store_true',help='从 index.jsonl 已提取候选块生成 roster.draft.json 草稿')
+    parser.add_argument('--school',default='',help='配合 --init-roster 预填学校英文名')
+    parser.add_argument('--merge-reused',action='store_true',help='将 SNAP/reused.json 安全并入各判定与裁决文件（禁止覆盖重名键）')
+    parser.add_argument('--approve',action='store_true',help='为已独立验收的阶段目录生成 approved.json 复用指纹')
+    parser.add_argument('--keys',help='配合 --approve 仅登记指定人员键（英文逗号分隔）')
     args=parser.parse_args()
     root=args.folder
-    batch=packets(root,load(root/'roster.json'),args.vocab)
-    table=read_table(args.vocab)
-    labels={r[table[0].index('专业方向')] for r in table[1:]}
-    if args.reuse:
-        reused=reuse(batch,load(args.reuse/'cards.json'),load(args.reuse/'approved.json'),labels)
-        write(root/'reused.json',reused)
-        batch={k:p for k,p in batch.items() if k not in reused}
-    if args.needs_review:
-        decisions=load(root/'decision.json') if (root/'decision.json').is_file() else {}
-        existing=load(root/'review.json') if (root/'review.json').is_file() else {}
-        target={k:p for k,p in batch.items() if k not in existing and needs_double_review(p,decisions.get(k),labels)}
-        write(root/'blind_review.json',{k:compact(p) for k,p in target.items()} if args.compact else target)
-        print(len(target))
-    else:
-        write(root/'blind.json',{k:compact(p) for k,p in batch.items()} if args.compact else batch)
-        print(len(batch))
+    try:
+        if args.init_roster:
+            print(json.dumps(init_roster(root, school=args.school), ensure_ascii=False))
+            raise SystemExit(0)
+        if args.merge_reused:
+            print(json.dumps(merge_reused(root), ensure_ascii=False))
+            raise SystemExit(0)
+        if args.merge_parts:
+            print(json.dumps(merge_parts(root, args.merge_parts), ensure_ascii=False))
+            raise SystemExit(0)
+        if args.approve:
+            key_list = [k.strip() for k in args.keys.split(',') if k.strip()] if args.keys else None
+            print(json.dumps(approve_stage(root, keys=key_list, vocab=args.vocab), ensure_ascii=False))
+            raise SystemExit(0)
+        batch=packets(root,load(root/'roster.json'),args.vocab)
+        table=read_table(args.vocab)
+        labels={r[table[0].index('专业方向')] for r in table[1:]}
+        if args.reuse:
+            reused=reuse(batch,load(args.reuse/'cards.json'),load(args.reuse/'approved.json'),labels)
+            write(root/'reused.json',reused)
+            batch={k:p for k,p in batch.items() if k not in reused}
+        if args.needs_review:
+            decisions=load(root/'decision.json') if (root/'decision.json').is_file() else {}
+            existing=load(root/'review.json') if (root/'review.json').is_file() else {}
+            target={k:p for k,p in batch.items()
+                    if k not in existing and needs_double_review(p,decisions.get(k),labels,strict=args.strict_review)}
+            payload={k:compact(p) for k,p in target.items()} if args.compact else target
+            write(root/'blind_review.json',payload)
+            if args.shard:
+                write_shards(root, payload, 'blind_review', args.shard)
+            print(len(target))
+        else:
+            payload={k:compact(p) for k,p in batch.items()} if args.compact else batch
+            write(root/'blind.json',payload)
+            if args.shard:
+                write_shards(root, payload, 'blind', args.shard)
+            print(len(batch))
+    except (ValidationError, ValueError, FileExistsError, FileNotFoundError) as exc:
+        print(f'错误：{exc}', file=sys.stderr)
+        raise SystemExit(2)

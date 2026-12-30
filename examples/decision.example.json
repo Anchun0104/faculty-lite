@@ -1,0 +1,17 @@
+{
+  "p001_alice_chen": {
+    "token": "<copy-exact-token-from-blind.json>",
+    "author": "primary-assessor",
+    "items": [
+      {
+        "label": "机械工程",
+        "level": "高",
+        "focus": "本人研究",
+        "kind": "本人研究陈述",
+        "span": 0,
+        "topic": "微纳尺度传热与热流动力学建模",
+        "reason": "个人研究陈述明确给出微纳尺度传热与热流建模核心方向"
+      }
+    ]
+  }
+}
