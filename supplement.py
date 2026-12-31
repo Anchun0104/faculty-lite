@@ -85,32 +85,50 @@ def next_sources(people, history, attempted=()):
     return rows,pending
 
 
+def _stage_card_gap(card):
+    if not isinstance(card, dict):
+        return ''
+    if card.get('unresolved'):
+        return '；'.join(str(x) for x in card['unresolved'])
+    if card.get('unranked'):
+        return '存在排序待裁决方向，须完成排序裁决或补查'
+    row = card.get('row') or []
+    tags = (row[12] if len(row) > 12 else '').strip()
+    level = (row[14] if len(row) > 14 else '').strip()
+    if not tags:
+        return '学科方向为空，须补查本人研究证据'
+    if level == '低':
+        return '存在低置信度学科方向，须补查更强研究证据'
+    return ''
+
+
 def _inferred_subject_gaps(folder, roster, vocab=None, stage=None):
     from review import ValidationError, classify, packets, resolve_strict_mode
     from work.scholar_audit import VOCAB, read_table
 
     inferred = {}
-    if stage is not None and (stage / 'cards.json').is_file():
-        cards = load(stage / 'cards.json')
-        if isinstance(cards, dict):
-            for key, card in cards.items():
-                if not isinstance(card, dict):
-                    continue
-                if card.get('unresolved'):
-                    inferred[key] = '；'.join(str(x) for x in card['unresolved'])
-                else:
-                    row = card.get('row') or []
-                    tags = (row[12] if len(row) > 12 else '').strip()
-                    level = (row[14] if len(row) > 14 else '').strip()
-                    if not tags:
-                        inferred[key] = '学科方向为空，须补查本人研究证据'
-                    elif level == '低':
-                        inferred[key] = '存在低置信度学科方向，须补查更强研究证据'
-        return inferred
+    stage_cards = None
+    if stage is not None:
+        cards_path = stage / 'cards.json'
+        require(cards_path.is_file(), '阶段目录缺少 cards.json')
+        stage_cards = load(cards_path)
+        require(isinstance(stage_cards, dict), '阶段目录 cards.json 格式异常')
 
     dec_path = folder / 'decision.json'
     if not dec_path.is_file():
+        if stage_cards is not None:
+            for person in roster.get('people', []):
+                key = person['key']
+                if person.get('identity_pending'):
+                    inferred[key] = '身份待核 ' + str(person['identity_pending'])
+                elif key not in stage_cards:
+                    inferred[key] = '阶段证据卡未覆盖该人员，须核查并补查'
+                else:
+                    gap = _stage_card_gap(stage_cards[key])
+                    if gap:
+                        inferred[key] = gap
         return inferred
+
     first = load(dec_path)
     if not isinstance(first, dict):
         return inferred
@@ -131,6 +149,9 @@ def _inferred_subject_gaps(folder, roster, vocab=None, stage=None):
 
     for person in roster.get('people', []):
         key = person['key']
+        if person.get('identity_pending'):
+            inferred[key] = '身份待核 ' + str(person['identity_pending'])
+            continue
         rec = first.get(key)
         if not isinstance(rec, dict):
             inferred[key] = '尚未完成学科方向初判，须核查并补查'
@@ -150,12 +171,29 @@ def _inferred_subject_gaps(folder, roster, vocab=None, stage=None):
                 continue
             if pending:
                 inferred[key] = '；'.join(pending)
-            elif not items:
+                continue
+            if not items:
                 inferred[key] = '分类结果为空，须补查本人研究证据'
-            elif any(v.get('level') == '低' for v in items):
+                continue
+            if any(v.get('level') == '低' for v in items):
                 inferred[key] = '存在低置信度学科方向，须补查更强研究证据'
+                continue
         elif isinstance(raw_items, list) and any(isinstance(v, dict) and v.get('level') == '低' for v in raw_items):
             inferred[key] = 'AI初判存在低置信度学科方向，须补查更强研究证据'
+            continue
+
+        if stage_cards is not None and key in stage_cards and batch is not None and key in batch:
+            stage_card = stage_cards[key]
+            if (isinstance(stage_card, dict)
+                    and isinstance(stage_card.get('packet'), dict)
+                    and stage_card['packet'].get('token') == batch[key]['token']
+                    and stage_card.get('decision') == rec
+                    and stage_card.get('review') == second.get(key)
+                    and stage_card.get('adjudication') == judgments.get(key)
+                    and stage_card.get('order') == orders.get(key)):
+                gap = _stage_card_gap(stage_card)
+                if gap:
+                    inferred[key] = gap
     return inferred
 
 

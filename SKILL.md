@@ -154,7 +154,7 @@ python deliver.py SNAP STAGE --verify --fast
 
 - 修订导出可加 `--previous OLD_STAGE`，并在 `roster.changes` 按人员键记 `[原因, 证据URL, 变更日期]` 或按字段细分 `{"字段名": [...], "*": [...]}`；可用 `roster.revision_tag` 和 `roster.version_suffix` 控制文件名。
 - 退出码 `3` 表示存在未决项、岗位/单位依据混入、审计材料缺失（未传 `--snapshot` 或缺 `label_reviews.json`/`cards.json`）或快速模式项未获 `--allow-fast` 放行，须逐项处理后重验。
-- `--verify` 会从原始快照重新验证主表 CSV、XLSX 全工作表（含公式与汇总值）、`cards.json` 与 `label_reviews.json` 的逐格一致性。
+- `--verify` 会从原始快照重新验证主表 CSV、XLSX 全工作表（含公式与汇总值）、`cards.json` 与 `label_reviews.json` 的逐格一致性；修订版可加 `--previous OLD_STAGE` 同步重算并校验“本次变更”工作表。
 - 正式交付前仍须完成通用规则第 13 节人工/语义抽查与统计核对，按第 14 节向用户汇报文件、范围、已核人数、缺口、受限及未决，并保存 `task_state.md`。
 
 ---

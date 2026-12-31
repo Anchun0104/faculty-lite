@@ -1047,6 +1047,497 @@ class PublicReleaseTest(unittest.TestCase):
         self.assertIn('为空', plan['p_noel']['reason'])
         self.assertEqual(candidates['p_noel'], ['https://example.edu/no-research'])
 
+    def test_redteam_p0_manual_short_passages_cannot_bypass_context_or_greenlight(self):
+        from review import expanded_quote_contexts, needs_double_review
+
+        snap = self.root / 'snap_manual_passage'
+        html = (
+            '<main><h1>Dr. Clara Historian</h1><p class="job">Associate Professor</p>'
+            '<p>She teaches a course on distributed protocols. '
+            'Her research focuses on medieval history.</p></main>'
+        )
+        meta = _collect_local(snap, 'https://example.edu/clara-manual', html, ['main', 'h1', '.job'], detail=True)
+        roster = {
+            'school': 'Manual Passage University',
+            'standard': '2.0',
+            'scope': 'History Dept',
+            'failures': '无',
+            'coverage': [['History', 'https://example.edu/clara-manual', '已提取', 1, '无', '无']],
+            'people': [{
+                'key': 'p_clara',
+                'name': 'Clara Historian',
+                'type': '教师',
+                'unit': 'Faculty of Arts',
+                'identity': '官方页核实',
+                'email': '',
+                'email_status': '已读页面未公开',
+                'home': 'https://example.edu/clara-manual',
+                'first': '2026-12-30',
+                'checked': '2026-12-30',
+                'channels': 'https://example.edu/clara-manual',
+                'next': '复核语境',
+                'gaps': {'邮箱': '未公开', '学科方向': '待核查'},
+                'sources': [{
+                    'file': meta['file'],
+                    'block': 0,
+                    'match': '详情页',
+                    'passages': ['distributed protocols', 'Her research focuses on medieval history.'],
+                }],
+            }],
+        }
+        write(snap / 'roster.json', roster)
+        pkt = packets(snap, roster)['p_clara']
+        self.assertTrue(pkt['evidence'][0]['manual_passages'])
+
+        short_decision = {
+            'token': pkt['token'],
+            'author': 'primary-a',
+            'items': [{
+                'label': '计算机科学',
+                'level': '高',
+                'focus': '本人研究',
+                'kind': '本人研究陈述',
+                'source': 0,
+                'role': '本人',
+                'time': '当前',
+                'object': '分布式协议',
+                'contribution': '研究分布式协议',
+                'topic': '分布式协议',
+                'reason': '误把授课短片段当研究',
+                'quote': 'distributed protocols',
+                'limit': '无明显局限',
+                'result': '通过',
+            }],
+        }
+        self.assertTrue(needs_double_review(pkt, short_decision, {'计算机科学', '历史学'}))
+        acc, pend = classify(pkt, short_decision, None, {'计算机科学', '历史学'})
+        self.assertEqual(acc, [])
+        self.assertTrue(pend)
+
+        acc_fast, pend_fast = classify(pkt, short_decision, None, {'计算机科学', '历史学'}, fast=True)
+        self.assertEqual(acc_fast, [])
+        self.assertTrue(any('职称、院系和授课不能单独证明研究' in p for p in pend_fast))
+
+        # Synthetic manual_passages without extracted_passages still falls back to full text
+        synthetic_ev = {
+            'text': 'She teaches a course on distributed protocols. Her research focuses on medieval history.',
+            'passages': ['distributed protocols'],
+            'manual_passages': True,
+        }
+        self.assertEqual(
+            expanded_quote_contexts(synthetic_ev, 'distributed protocols'),
+            ['She teaches a course on distributed protocols.'],
+        )
+
+        # Legitimate full-sentence research quote under manual_passages still passes greenlight
+        true_decision = {
+            'token': pkt['token'],
+            'author': 'primary-a',
+            'items': [{
+                'label': '历史学',
+                'level': '高',
+                'focus': '本人研究',
+                'kind': '本人研究陈述',
+                'source': 0,
+                'role': '本人',
+                'time': '当前',
+                'object': '中世纪历史',
+                'contribution': '研究中世纪历史',
+                'topic': '中世纪历史',
+                'reason': '个人页明确聚焦中世纪历史',
+                'quote': 'Her research focuses on medieval history.',
+                'limit': '无明显局限',
+                'result': '通过',
+            }],
+        }
+        self.assertFalse(needs_double_review(pkt, true_decision, {'计算机科学', '历史学'}))
+
+    def test_redteam_p0_empty_cards_and_zero_tag_missing_artifacts_blocked_by_gate(self):
+        snap = self.root / 'snap_empty_cards'
+        html = (
+            '<main><h1>Dr. Ada Gate</h1><p class="job">Professor</p>'
+            '<p>Her research focuses on compiler algorithms and algebraic topology.</p></main>'
+        )
+        meta = _collect_local(snap, 'https://example.edu/ada-gate', html, ['main', 'h1', '.job'], detail=True)
+        roster = {
+            'school': 'Empty Card University',
+            'standard': '2.0',
+            'scope': 'CS Dept',
+            'failures': '无',
+            'coverage': [['CS', 'https://example.edu/ada-gate', '已提取', 1, '无', '无']],
+            'people': [{
+                'key': 'p_ada',
+                'name': 'Ada Gate',
+                'type': '教师',
+                'unit': 'School of Science',
+                'identity': '官方页核实',
+                'email': '',
+                'email_status': '已读页面未公开',
+                'home': 'https://example.edu/ada-gate',
+                'first': '2026-12-30',
+                'checked': '2026-12-30',
+                'channels': 'https://example.edu/ada-gate',
+                'next': '复核',
+                'gaps': {'邮箱': '未公开', '学科方向': '待核查'},
+                'sources': [{'file': meta['file'], 'block': 0, 'match': '详情页'}],
+            }],
+        }
+        write(snap / 'roster.json', roster)
+        pkt = packets(snap, roster)['p_ada']
+        write(snap / 'decision.json', {
+            'p_ada': {
+                'token': pkt['token'],
+                'author': 'primary-a',
+                'items': [
+                    {
+                        'label': '计算机科学', 'level': '高', 'focus': '本人研究', 'kind': '本人研究陈述',
+                        'source': 0, 'role': '本人', 'time': '当前', 'object': '编译器算法',
+                        'contribution': '研究编译器算法', 'topic': '编译器算法', 'reason': '研究编译器算法',
+                        'quote': 'Her research focuses on compiler algorithms and algebraic topology.',
+                        'limit': '无明显局限', 'result': '通过',
+                    },
+                    {
+                        'label': '数学', 'level': '高', 'focus': '本人研究', 'kind': '本人研究陈述',
+                        'source': 0, 'role': '本人', 'time': '当前', 'object': '代数拓扑',
+                        'contribution': '研究代数拓扑', 'topic': '代数拓扑', 'reason': '研究代数拓扑',
+                        'quote': 'Her research focuses on compiler algorithms and algebraic topology.',
+                        'limit': '无明显局限', 'result': '通过',
+                    },
+                ],
+            }
+        })
+        stage_multi = self.root / 'stage_multi_empty_cards'
+        deliver(snap, stage_multi)
+        csv_multi = next(stage_multi.glob('*.csv'))
+
+        # Tamper cards.json to empty {} -> --gate --strict-review MUST fail (exit 3)
+        (stage_multi / 'cards.json').write_text('{}', encoding='utf-8')
+        empty_cards_res = subprocess.run(
+            [sys.executable, str(ROOT / 'work/scholar_audit.py'), str(csv_multi),
+             '--snapshot', str(stage_multi), '--gate', '--strict-review'],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(empty_cards_res.returncode, 3)
+
+        # Tamper cards.json to malformed object without decision -> MUST fail (exit 3)
+        (stage_multi / 'cards.json').write_text('{"p_ada": {}}', encoding='utf-8')
+        malformed_res = subprocess.run(
+            [sys.executable, str(ROOT / 'work/scholar_audit.py'), str(csv_multi),
+             '--snapshot', str(stage_multi), '--gate', '--strict-review'],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(malformed_res.returncode, 3)
+
+        # All-blank CSV (0 tags, with unresolved person)
+        (snap / 'decision.json').write_text(json.dumps({
+            'p_ada': {'token': pkt['token'], 'author': 'primary-a', 'items': []},
+        }, ensure_ascii=False), encoding='utf-8')
+        stage_blank = self.root / 'stage_blank_unresolved'
+        deliver(snap, stage_blank)
+        csv_blank = next(stage_blank.glob('*.csv'))
+
+        # Without --snapshot -> MUST fail (exit 3)
+        no_snap_blank = subprocess.run(
+            [sys.executable, str(ROOT / 'work/scholar_audit.py'), str(csv_blank), '--gate'],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(no_snap_blank.returncode, 3)
+
+        # Delete cards.json and label_reviews.json -> MUST fail (exit 3)
+        (stage_blank / 'cards.json').unlink()
+        (stage_blank / 'label_reviews.json').unlink()
+        missing_both = subprocess.run(
+            [sys.executable, str(ROOT / 'work/scholar_audit.py'), str(csv_blank),
+             '--snapshot', str(stage_blank), '--gate'],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(missing_both.returncode, 3)
+
+        # Legitimate 0-tag batch (double-blind both empty, 0 unresolved) MUST pass --gate
+        write(snap / 'review.json', {
+            'p_ada': {'token': pkt['token'], 'author': 'reviewer-b', 'items': []},
+        })
+        stage_blank_ok = self.root / 'stage_blank_clean'
+        deliver(snap, stage_blank_ok)
+        csv_blank_ok = next(stage_blank_ok.glob('*.csv'))
+        clean_blank_gate = subprocess.run(
+            [sys.executable, str(ROOT / 'work/scholar_audit.py'), str(csv_blank_ok),
+             '--snapshot', str(stage_blank_ok), '--gate', '--strict-review'],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(clean_blank_gate.returncode, 0, clean_blank_gate.stdout + clean_blank_gate.stderr)
+
+    def test_redteam_p0_double_blind_wrong_person_in_label_reviews_blocked_by_gate(self):
+        snap = self.root / 'snap_wrong_person'
+        html = (
+            '<main><h1>Dr. Alan Double</h1><p class="job">Professor</p>'
+            '<p>His research focuses on compiler verification and formal logic.</p></main>'
+        )
+        meta = _collect_local(snap, 'https://example.edu/alan-double', html, ['main', 'h1', '.job'], detail=True)
+        roster = {
+            'school': 'Double Blind University',
+            'standard': '2.0',
+            'scope': 'CS Dept',
+            'failures': '无',
+            'coverage': [['CS', 'https://example.edu/alan-double', '已提取', 1, '无', '无']],
+            'people': [{
+                'key': 'p_alan',
+                'name': 'Alan Double',
+                'type': '教师',
+                'unit': 'School of Science',
+                'identity': '官方页核实',
+                'email': '',
+                'email_status': '已读页面未公开',
+                'home': 'https://example.edu/alan-double',
+                'first': '2026-12-30',
+                'checked': '2026-12-30',
+                'channels': 'https://example.edu/alan-double',
+                'next': '无',
+                'gaps': {'邮箱': '未公开'},
+                'sources': [{'file': meta['file'], 'block': 0, 'match': '详情页'}],
+            }],
+        }
+        write(snap / 'roster.json', roster)
+        pkt = packets(snap, roster)['p_alan']
+        items = [
+            {
+                'label': '计算机科学', 'level': '高', 'focus': '本人研究', 'kind': '本人研究陈述',
+                'source': 0, 'role': '本人', 'time': '当前', 'object': '编译器验证',
+                'contribution': '研究编译器验证方法', 'topic': '编译器验证', 'reason': '明确研究编译器验证',
+                'quote': 'His research focuses on compiler verification and formal logic.',
+                'limit': '无明显局限', 'result': '通过', 'context': '独立核验编译器验证贡献',
+            },
+            {
+                'label': '数学', 'level': '高', 'focus': '本人研究', 'kind': '本人研究陈述',
+                'source': 0, 'role': '本人', 'time': '当前', 'object': '形式逻辑',
+                'contribution': '研究形式逻辑理论', 'topic': '形式逻辑', 'reason': '明确研究形式逻辑',
+                'quote': 'His research focuses on compiler verification and formal logic.',
+                'limit': '无明显局限', 'result': '通过', 'context': '独立核验形式逻辑贡献',
+            },
+        ]
+        write(snap / 'decision.json', {'p_alan': {'token': pkt['token'], 'author': 'primary-a', 'items': items}})
+        write(snap / 'review.json', {'p_alan': {'token': pkt['token'], 'author': 'reviewer-b', 'items': items}})
+        stage = self.root / 'stage_db_ok'
+        deliver(snap, stage, strict_review=True)
+        csv_path = next(stage.glob('*.csv'))
+
+        ok_gate = subprocess.run(
+            [sys.executable, str(ROOT / 'work/scholar_audit.py'), str(csv_path),
+             '--snapshot', str(stage), '--gate', '--strict-review'],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(ok_gate.returncode, 0, ok_gate.stdout + ok_gate.stderr)
+
+        # Tamper person key on one double-blind review index record to a nonexistent person
+        idx_path = stage / 'label_reviews.json'
+        reviews = json.loads(idx_path.read_text(encoding='utf-8'))
+        reviews[0]['person'] = 'ghost_person'
+        idx_path.write_text(json.dumps(reviews, ensure_ascii=False, indent=2), encoding='utf-8')
+
+        bad_gate = subprocess.run(
+            [sys.executable, str(ROOT / 'work/scholar_audit.py'), str(csv_path),
+             '--snapshot', str(stage), '--gate', '--strict-review'],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(bad_gate.returncode, 3)
+        report = json.loads(bad_gate.stdout)
+        self.assertEqual(report['快照检查']['逐标签复核']['无效索引条数'], 1)
+        self.assertEqual(report['快照检查']['逐标签复核']['未匹配或重复项'], 1)
+
+    def test_redteam_p1_verify_previous_checks_changes_sheet_integrity(self):
+        snap = self.root / 'snap_rev_changes'
+        html = (
+            '<main><h1>Dr. Emmy Rev</h1><p class="job">Professor</p>'
+            '<p>Her research focuses on abstract algebra.</p></main>'
+        )
+        meta = _collect_local(snap, 'https://example.edu/emmy-rev', html, ['main', 'h1', '.job'], detail=True)
+        roster = {
+            'school': 'Revision University',
+            'standard': '2.0',
+            'scope': 'Math Dept',
+            'failures': '无',
+            'coverage': [['Math', 'https://example.edu/emmy-rev', '已提取', 1, '无', '无']],
+            'people': [{
+                'key': 'p_emmy',
+                'name': 'Emmy Rev',
+                'type': '教师',
+                'unit': 'Faculty of Science',
+                'identity': '官方页核实',
+                'email': '',
+                'email_status': '已读页面未公开',
+                'home': 'https://example.edu/emmy-rev',
+                'first': '2026-12-29',
+                'checked': '2026-12-29',
+                'channels': 'https://example.edu/emmy-rev',
+                'next': '无',
+                'gaps': {'邮箱': '未公开'},
+                'notes': '初版',
+                'sources': [{'file': meta['file'], 'block': 0, 'match': '详情页'}],
+            }],
+        }
+        write(snap / 'roster.json', roster)
+        pkt = packets(snap, roster)['p_emmy']
+        dec = {
+            'p_emmy': {
+                'token': pkt['token'],
+                'author': 'primary-a',
+                'items': [{
+                    'label': '数学', 'level': '高', 'focus': '本人研究', 'kind': '本人研究陈述',
+                    'source': 0, 'role': '本人', 'time': '当前', 'object': '抽象代数',
+                    'contribution': '研究抽象代数理论', 'topic': '抽象代数', 'reason': '个人页明确研究抽象代数',
+                    'quote': 'Her research focuses on abstract algebra.',
+                    'limit': '无明显局限', 'result': '通过',
+                }],
+            }
+        }
+        write(snap / 'decision.json', dec)
+        stage1 = self.root / 'stage_rev_v1'
+        deliver(snap, stage1)
+
+        # Create revision updating notes with roster.changes metadata
+        roster['people'][0]['notes'] = '修订说明'
+        roster['changes'] = {'p_emmy': ['补充备注', 'https://example.edu/emmy-rev', '2026-12-30']}
+        (snap / 'roster.json').write_text(json.dumps(roster, ensure_ascii=False, indent=2), encoding='utf-8')
+        pkt2 = packets(snap, roster)['p_emmy']
+        dec['p_emmy']['token'] = pkt2['token']
+        (snap / 'decision.json').write_text(json.dumps(dec, ensure_ascii=False, indent=2), encoding='utf-8')
+
+        stage2 = self.root / 'stage_rev_v2'
+        deliver(snap, stage2, previous=stage1)
+        xlsx2 = next(stage2.glob('*.xlsx'))
+
+        # Clean CLI --verify --previous passes
+        ok_cli = subprocess.run(
+            [sys.executable, str(ROOT / 'deliver.py'), str(snap), str(stage2),
+             '--verify', '--previous', str(stage1)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(ok_cli.returncode, 0, ok_cli.stdout + ok_cli.stderr)
+
+        # Tamper 新值 in 本次变更 -> BOTH verify(..., previous=stage1) and verify(...) MUST fail
+        wb = load_workbook(xlsx2)
+        wb['本次变更']['E2'] = '篡改后的新值'
+        wb.save(xlsx2)
+        wb.close()
+        with self.assertRaises(ValidationError):
+            verify(snap, stage2, previous=stage1)
+        with self.assertRaises(ValidationError):
+            verify(snap, stage2)
+
+        # Delete entire 本次变更 sheet -> --verify --previous MUST fail
+        stage3 = self.root / 'stage_rev_v3'
+        deliver(snap, stage3, previous=stage1)
+        xlsx3 = next(stage3.glob('*.xlsx'))
+        wb3 = load_workbook(xlsx3)
+        del wb3['本次变更']
+        wb3.save(xlsx3)
+        wb3.close()
+        bad_cli = subprocess.run(
+            [sys.executable, str(ROOT / 'deliver.py'), str(snap), str(stage3),
+             '--verify', '--previous', str(stage1)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(bad_cli.returncode, 0)
+
+    def test_redteam_p1_supplement_with_old_stage_respects_current_empty_and_new_people(self):
+        from supplement import plan_from_roster
+
+        snap_old = self.root / 'snap_sup_old'
+        html = (
+            '<main><h1>Dr. Noel Reclass</h1><p class="job">Professor</p>'
+            '<p>His research focuses on algebraic geometry.</p></main>'
+        )
+        meta_old = _collect_local(snap_old, 'https://example.edu/noel-old', html, ['main', 'h1', '.job'], detail=True)
+        roster_old = {
+            'school': 'Sup Stage University',
+            'standard': '2.0',
+            'scope': 'Math Dept',
+            'failures': '无',
+            'coverage': [['Math', 'https://example.edu/noel-old', '已提取', 1, '无', '无']],
+            'people': [{
+                'key': 'p_noel',
+                'name': 'Noel Reclass',
+                'type': '教师',
+                'unit': 'Faculty of Science',
+                'identity': '官方页核实',
+                'email': '',
+                'email_status': '已读页面未公开',
+                'home': 'https://example.edu/noel-old',
+                'first': '2026-12-29',
+                'checked': '2026-12-29',
+                'channels': 'https://example.edu/noel-old',
+                'next': '无',
+                'gaps': {'邮箱': '未公开'},
+                'sources': [{'file': meta_old['file'], 'block': 0, 'match': '详情页'}],
+            }],
+        }
+        write(snap_old / 'roster.json', roster_old)
+        pkt_old = packets(snap_old, roster_old)['p_noel']
+        write(snap_old / 'decision.json', {
+            'p_noel': {
+                'token': pkt_old['token'],
+                'author': 'primary-a',
+                'items': [{
+                    'label': '数学', 'level': '高', 'focus': '本人研究', 'kind': '本人研究陈述',
+                    'source': 0, 'role': '本人', 'time': '当前', 'object': '代数几何',
+                    'contribution': '研究代数几何理论', 'topic': '代数几何', 'reason': '研究代数几何',
+                    'quote': 'His research focuses on algebraic geometry.',
+                    'limit': '无明显局限', 'result': '通过',
+                }],
+            }
+        })
+        old_stage = self.root / 'stage_sup_old'
+        deliver(snap_old, old_stage)
+
+        # New batch: p_noel now has empty AI decision, and p_new is newly added without decision
+        snap_new = self.root / 'snap_sup_new'
+        html_dir = (
+            '<div class="card"><h3><a href="https://example.edu/noel-new">Noel Reclass</a></h3>'
+            '<p class="role">Professor</p></div>'
+            '<div class="card"><h3><a href="https://example.edu/new-person">New Scholar</a></h3>'
+            '<p class="role">Assistant Professor</p></div>'
+        )
+        meta_new = _collect_local(snap_new, 'https://example.edu/dir-new', html_dir, ['.card', 'h3', '.role'], detail=False)
+        roster_new = {
+            'school': 'Sup Stage University',
+            'standard': '2.0',
+            'scope': 'Math Dept',
+            'failures': '无',
+            'coverage': [['Math', 'https://example.edu/dir-new', '已提取', 2, '无', '无']],
+            'people': [
+                {
+                    'key': 'p_noel', 'name': 'Noel Reclass', 'type': '教师', 'unit': 'Faculty of Science',
+                    'identity': '目录页核实', 'email': '', 'email_status': '已读页面未公开',
+                    'first': '2026-12-30', 'checked': '2026-12-30', 'channels': 'https://example.edu/dir-new',
+                    'next': '补查详情页', 'gaps': {'邮箱': '未公开'},
+                    'sources': [{'file': meta_new['file'], 'block': 0, 'match': '目录页块 0'}],
+                },
+                {
+                    'key': 'p_new', 'name': 'New Scholar', 'type': '教师', 'unit': 'Faculty of Science',
+                    'identity': '目录页核实', 'email': '', 'email_status': '已读页面未公开',
+                    'first': '2026-12-30', 'checked': '2026-12-30', 'channels': 'https://example.edu/dir-new',
+                    'next': '补查详情页', 'gaps': {'邮箱': '未公开'},
+                    'sources': [{'file': meta_new['file'], 'block': 1, 'match': '目录页块 1'}],
+                },
+            ],
+        }
+        write(snap_new / 'roster.json', roster_new)
+        pkts_new = packets(snap_new, roster_new)
+        write(snap_new / 'decision.json', {
+            'p_noel': {'token': pkts_new['p_noel']['token'], 'author': 'primary-a', 'items': []},
+        })
+        history = RequestHistory(snap_new / 'index.jsonl')
+        plan, candidates = plan_from_roster(snap_new, roster_new, history, stage=old_stage)
+        self.assertIn('p_noel', plan)
+        self.assertIn('为空', plan['p_noel']['reason'])
+        self.assertIn('p_new', plan)
+        self.assertEqual(candidates['p_noel'], ['https://example.edu/noel-new'])
+        self.assertEqual(candidates['p_new'], ['https://example.edu/new-person'])
+
+        # Missing cards.json in --stage should error explicitly
+        with self.assertRaises(ValidationError):
+            plan_from_roster(snap_new, roster_new, history, stage=self.root / 'nonexistent_stage')
+
     def test_doctor_readiness_check(self):
         report = doctor.check_environment()
         self.assertTrue(report['ok'])

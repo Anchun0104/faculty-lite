@@ -180,49 +180,74 @@ def snapshot_checks(folder, rows, details, labels, card_quotes=None, card_meta=N
     out = {}
     if folder and (folder / "cards.json").is_file():
         cards = json.loads((folder / "cards.json").read_text(encoding="utf-8-sig"))
+        if not isinstance(cards, dict) or any(not isinstance(c, dict) for c in cards.values()):
+            raise ValueError("cards.json 需要适配为对象映射")
         out["排序待裁决人数"] = sum("unranked" in card for card in cards.values())
         out["逐项未决人数"] = sum("unresolved" in c for c in cards.values())
         out["逐项裁决"] = dict(Counter(d["result"] for c in cards.values()
                                      for d in c.get("adjudication",{}).get("items",{}).values()))
-        if any("decision" in c for c in cards.values()):
-            if str(ROOT) not in sys.path:
-                sys.path.insert(0,str(ROOT))
-            from review import classify, expanded_quote_contexts
-            if len(cards)!=len(rows):
-                raise ValueError("证据卡人数不符")
+        if len(cards) != len(rows):
+            raise ValueError("证据卡人数不符")
+        if any(not isinstance(c.get("packet"), dict) or "decision" not in c
+               or not isinstance(c.get("row"), list) or len(c["row"]) != 21
+               for c in cards.values()):
+            raise ValueError("证据卡缺少必要字段（packet/decision/row）")
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        from review import classify, expanded_quote_contexts
+        if card_meta is not None:
+            card_meta["verified"] = True
+        verified_quotes = 0
+        for i, (key, c) in enumerate(cards.items(), 2):
+            is_fast_card = c.get("mode") == "fast_candidate"
+            is_strict_card = strict_review or c.get("review_mode") == "strict"
+            if is_fast_card and is_strict_card:
+                raise ValueError("快速模式证据卡不符合严格双盲模式")
+            items, issues = classify(c["packet"], c["decision"], c.get("review"), labels,
+                                     c.get("order"), c.get("adjudication"),
+                                     fast=is_fast_card, strict_greenlight=is_strict_card)
+            identity_blocked = any(str(x).startswith("身份待核 ") for x in c.get("unresolved", []))
+            expected_tags = "" if ("unranked" in c or identity_blocked) else "；".join(v["label"] for v in items)
+            if (key != c["packet"].get("key") or (issues and "unresolved" not in c)
+                    or [str(v).strip() for v in c["row"]] != rows[i]
+                    or expected_tags != rows[i][12]):
+                raise ValueError("逐标签裁决与主表不符")
             if card_meta is not None:
-                card_meta["verified"] = True
-            verified_quotes = 0
-            for i,(key,c) in enumerate(cards.items(),2):
-                is_fast_card = c.get("mode") == "fast_candidate"
-                is_strict_card = strict_review or c.get("review_mode") == "strict"
-                if is_fast_card and is_strict_card:
-                    raise ValueError("快速模式证据卡不符合严格双盲模式")
-                items,issues = classify(c["packet"],c["decision"],c.get("review"),labels,
-                                        c.get("order"),c.get("adjudication"),
-                                        fast=is_fast_card,strict_greenlight=is_strict_card)
-                identity_blocked = any(str(x).startswith("身份待核 ") for x in c.get("unresolved", []))
-                expected_tags = "" if ("unranked" in c or identity_blocked) else "；".join(v["label"] for v in items)
-                if (key!=c["packet"]["key"] or (issues and "unresolved" not in c)
-                        or [v.strip() for v in c["row"]]!=rows[i]
-                        or expected_tags!=rows[i][12]):
-                    raise ValueError("逐标签裁决与主表不符")
-                if card_meta is not None and c.get("review") is None and items:
+                card_meta["row_person"][i] = key
+                if c.get("review") is None and items:
                     if is_fast_card:
                         card_meta["fast_single"].add((i, key))
                     elif not issues:
                         card_meta["greenlight"].add((i, key))
-                active_tags = set(rows[i][12].split("；")) if rows[i][12] else set()
-                evidence_list = c["packet"].get("evidence", [])
-                for v in items:
-                    if v["label"] in active_tags:
-                        verified_quotes += 1
-                        if card_quotes is not None and v.get("quote"):
-                            src_idx = v.get("source")
-                            ev = evidence_list[src_idx] if isinstance(src_idx, int) and 0 <= src_idx < len(evidence_list) else None
-                            for ctx_sent in dict.fromkeys([v["quote"], *(expanded_quote_contexts(ev, v["quote"]) if ev else [])]):
-                                card_quotes[i][v["label"]].append(ctx_sent)
-            out["证据卡原文核对"] = {"匹配项": verified_quotes}
+            active_tags = set(rows[i][12].split("；")) if rows[i][12] else set()
+            evidence_list = c["packet"].get("evidence", [])
+            if c.get("review") is not None:
+                expected_review_ref = "review.json#" + key
+            elif is_fast_card:
+                expected_review_ref = "fast_single_pass#" + key
+            else:
+                expected_review_ref = "tiered_greenlight#" + key
+            adj_items = c["adjudication"].get("items", {}) if isinstance(c.get("adjudication"), dict) else {}
+            for v in items:
+                if v["label"] in active_tags:
+                    verified_quotes += 1
+                    src_idx = v.get("source")
+                    ev = evidence_list[src_idx] if isinstance(src_idx, int) and 0 <= src_idx < len(evidence_list) else None
+                    if card_meta is not None:
+                        locator = (f"{ev['source_url']} block {ev['block']}"
+                                   if isinstance(ev, dict) and "source_url" in ev and "block" in ev else None)
+                        card_meta["expected_reviews"][(i, v["label"], v["level"])] = {
+                            "person": key,
+                            "decision": "decision.json#" + key,
+                            "review": expected_review_ref,
+                            "evidence": ev.get("sha256") if isinstance(ev, dict) else None,
+                            "locator": locator,
+                            "adjudication": ("adjudication.json#" + key) if v["label"] in adj_items else None,
+                        }
+                    if card_quotes is not None and v.get("quote"):
+                        for ctx_sent in dict.fromkeys([v["quote"], *(expanded_quote_contexts(ev, v["quote"]) if ev else [])]):
+                            card_quotes[i][v["label"]].append(ctx_sent)
+        out["证据卡原文核对"] = {"匹配项": verified_quotes}
     profiles = read_snapshot(folder, "profile_records.json")
     if profiles is None and folder and (folder / "index.jsonl").is_file():
         profiles = []
@@ -272,7 +297,8 @@ def audit(path, vocab=VOCAB, folder=None, details=False, strict_review=False):
         raise ValueError("无数据或存在非 21 列记录")
     rows = {i: [v.strip() for v in r] for i, r in enumerate(data[1:], 2)}
     card_quotes = defaultdict(lambda: defaultdict(list))
-    card_meta = {"verified": False, "greenlight": set(), "fast_single": set()}
+    card_meta = {"verified": False, "greenlight": set(), "fast_single": set(),
+                 "row_person": {}, "expected_reviews": {}}
     checks = snapshot_checks(folder, rows, details, labels, card_quotes, card_meta, strict_review=strict_review)
     issues = defaultdict(list)
     indices = defaultdict(lambda: defaultdict(list))
@@ -358,11 +384,26 @@ def audit(path, vocab=VOCAB, folder=None, details=False, strict_review=False):
             if is_fast and review_ref != "fast_single_pass#" + person_key:
                 invalid.append(j)
                 continue
-            if card_meta["verified"] and (
-                    is_greenlight != ((key[0], person_key) in card_meta["greenlight"])
-                    or is_fast != ((key[0], person_key) in card_meta["fast_single"])):
-                invalid.append(j)
-                continue
+            if card_meta["verified"]:
+                exp = card_meta["expected_reviews"].get(key)
+                actual_adj = item.get("adjudication")
+                adj_ok = (
+                    (isinstance(actual_adj, str) and actual_adj.strip() == exp["adjudication"])
+                    if exp and exp["adjudication"] is not None
+                    else (actual_adj is None or actual_adj == "")
+                )
+                if (exp is None
+                        or card_meta["row_person"].get(key[0]) != person_key
+                        or person_key != exp["person"]
+                        or item["decision"].strip() != exp["decision"]
+                        or review_ref != exp["review"]
+                        or (exp["evidence"] is not None and item["evidence"].strip() != exp["evidence"])
+                        or (exp["locator"] is not None and item["locator"].strip() != exp["locator"])
+                        or not adj_ok
+                        or is_greenlight != ((key[0], person_key) in card_meta["greenlight"])
+                        or is_fast != ((key[0], person_key) in card_meta["fast_single"])):
+                    invalid.append(j)
+                    continue
             actual[key] += 1
             if is_greenlight:
                 greenlight += 1
@@ -414,14 +455,15 @@ if __name__ == "__main__":
     index = result["快照检查"]["逐标签复核"]
     gate_reasons = []
     if args.gate:
-        if result["标签项"] > 0:
-            if not args.snapshot:
-                gate_reasons.append("缺少快照目录（--snapshot）")
-            else:
-                if not isinstance(index, dict):
-                    gate_reasons.append("缺少逐标签复核索引（label_reviews.json）")
-                if not (args.snapshot / "cards.json").is_file():
-                    gate_reasons.append("缺少本地证据卡（cards.json）")
+        if not args.snapshot:
+            gate_reasons.append("缺少快照目录（--snapshot）")
+        else:
+            if not isinstance(index, dict):
+                gate_reasons.append("缺少逐标签复核索引（label_reviews.json）")
+            if not (args.snapshot / "cards.json").is_file():
+                gate_reasons.append("缺少本地证据卡（cards.json）")
+            elif "证据卡原文核对" not in result["快照检查"]:
+                gate_reasons.append("本地证据卡未完成完整性核验（cards.json）")
         if isinstance(index, dict):
             if index["未匹配或重复项"] or index["无效索引条数"]:
                 gate_reasons.append("逐标签复核索引存在未匹配、重复或无效条数")

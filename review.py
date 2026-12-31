@@ -202,6 +202,8 @@ def packets(folder, roster, vocab=VOCAB):
                 require(isinstance(spans,list) and spans and all(
                     isinstance(s,str) and s.strip() and s in block['text'] for s in spans),
                     '所选证据段无法定位')
+                if evidence[-1].get('passages'):
+                    evidence[-1]['extracted_passages'] = evidence[-1]['passages']
                 evidence[-1]['passages']=spans
                 evidence[-1]['manual_passages']=True
         if len(evidence)>1:
@@ -289,10 +291,15 @@ def _find_sentence_matches(text, quote):
 
 
 def expanded_quote_contexts(evidence_item, quote):
-    """Recover full sentences containing quote from passages first, falling back to full block text."""
+    """Recover full sentences containing quote from extracted paragraphs or full block text."""
     hits = []
     if isinstance(evidence_item, dict):
-        for p in evidence_item.get('passages') or ():
+        candidate_passages = (
+            evidence_item.get('extracted_passages')
+            if evidence_item.get('manual_passages')
+            else evidence_item.get('passages')
+        ) or ()
+        for p in candidate_passages:
             if isinstance(p, str) and quote_in_text(quote, p):
                 hits.extend(_find_sentence_matches(p, quote))
         if not hits:

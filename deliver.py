@@ -256,7 +256,22 @@ def build_workbook_spec(rows, issues, roster, table, vocab, changes=None, fast=F
     return spec
 
 
-def verify_workbook(path, spec, allow_extra_changes=False):
+def compute_changes(previous, cards, roster):
+    old = load(previous / 'cards.json')
+    require(isinstance(old, dict) and all(isinstance(c, dict) and isinstance(c.get('row'), list)
+            and len(c['row']) == 21 for c in old.values()), '基线证据卡异常')
+    require(all(c['row'][3] == roster['school'] for c in old.values()), '基线学校不符')
+    changes = []
+    for key in sorted(set(old) | set(cards)):
+        before = old[key]['row'] if key in old else [''] * 21
+        after = cards[key]['row'] if key in cards else [''] * 21
+        for field, a, b in zip(columns(), before, after, strict=True):
+            if a != b:
+                changes.append([key, roster['school'], field, a, b, *change_meta(roster, key, field)])
+    return changes
+
+
+def verify_workbook(path, spec, allow_extra_changes=False, cards=None, roster=None):
     from openpyxl import load_workbook
 
     book = load_workbook(path, read_only=True, data_only=False)
@@ -265,9 +280,31 @@ def verify_workbook(path, spec, allow_extra_changes=False):
         actual_names = list(book.sheetnames)
         if allow_extra_changes and '本次变更' in actual_names and '本次变更' not in expected_names:
             require(actual_names == expected_names + ['本次变更'], '工作簿工作表缺失或顺序异常')
-            change_rows = list(book['本次变更'].values)
-            require(bool(change_rows) and _normalize_sheet_rows([change_rows[0]], len(CHANGES_HEADER))[0] == CHANGES_HEADER,
+            change_rows = _normalize_sheet_rows(book['本次变更'].values, len(CHANGES_HEADER))
+            require(bool(change_rows) and change_rows[0] == CHANGES_HEADER,
                     '本次变更工作表表头异常')
+            data_rows = change_rows[1:]
+            require(bool(data_rows), '本次变更工作表缺少记录')
+            no_change_row = ['无变更'] + [''] * (len(CHANGES_HEADER) - 1)
+            if data_rows != [no_change_row]:
+                col_index = {name: idx for idx, name in enumerate(columns())}
+                seen_pairs = set()
+                for row in data_rows:
+                    key, school, field, old_val, new_val, reason, ev_url, chg_date = row
+                    require(isinstance(key, str) and key.strip() and field in col_index,
+                            '本次变更工作表存在非法人员键或字段名')
+                    pair = (key, field)
+                    require(pair not in seen_pairs, '本次变更工作表存在重复字段变更记录')
+                    seen_pairs.add(pair)
+                    require(old_val != new_val, '本次变更工作表存在无实际差异记录')
+                    if roster is not None:
+                        require(school == roster['school'], '本次变更工作表学校与当前名册不符')
+                        require([reason, ev_url, chg_date] == change_meta(roster, key, field),
+                                '本次变更工作表变更说明与 roster.changes 不一致')
+                    if cards is not None:
+                        expected_new = cards[key]['row'][col_index[field]] if key in cards else ''
+                        require(new_val == expected_new,
+                                f'本次变更工作表 {key} 字段 {field} 的新值与当前主表不一致')
         else:
             require(actual_names == expected_names, '工作簿工作表缺失或顺序异常')
         for s in spec:
@@ -316,7 +353,7 @@ def workbook(path, rows, issues, roster, table, vocab, changes, fast=False):
     verify_workbook(path, spec, allow_extra_changes=False)
 
 
-def verify(root, out, vocab=VOCAB, fast=False, strict_review=False):
+def verify(root, out, vocab=VOCAB, previous=None, fast=False, strict_review=False):
     rows,reviews,issues,cards,roster,table = assemble(root,vocab,fast=fast,strict_review=strict_review)
     effective_strict = resolve_strict_mode(root, roster, strict_review)
     require(not any('unranked' in card for card in cards.values()), '尚有排序待裁决，禁止发布')
@@ -327,8 +364,10 @@ def verify(root, out, vocab=VOCAB, fast=False, strict_review=False):
     require(read_table(path)==[columns(),*rows], '主表与原始证据不一致')
     signature=digest(path)
     require(load(out/'label_reviews.json')==[dict(r,csv_sha256=signature) for r in reviews], '索引不一致')
-    spec = build_workbook_spec(rows, issues, roster, table, vocab, changes=None, fast=fast)
-    verify_workbook(path.with_suffix('.xlsx'), spec, allow_extra_changes=True)
+    changes = compute_changes(previous, cards, roster) if previous else None
+    spec = build_workbook_spec(rows, issues, roster, table, vocab, changes=changes, fast=fast)
+    verify_workbook(path.with_suffix('.xlsx'), spec, allow_extra_changes=(previous is None),
+                    cards=cards, roster=roster)
     return dict(rows=len(rows),labels=len(reviews),pending=len(issues),
                 unresolved=sum('unresolved' in c for c in cards.values()),
                 mode='fast_candidate' if fast else ('strict' if effective_strict else 'standard'))
@@ -339,17 +378,7 @@ def deliver(root, out, vocab=VOCAB, previous=None, fast=False, strict_review=Fal
     rows,reviews,issues,cards,roster,table = assemble(root,vocab,fast=fast,strict_review=strict_review)
     effective_strict = resolve_strict_mode(root, roster, strict_review)
     safe(rows)
-    changes=None
-    if previous:
-        old=load(previous/'cards.json')
-        require(all(c['row'][3]==roster['school'] for c in old.values()),'基线学校不符')
-        changes=[]
-        for key in sorted(set(old)|set(cards)):
-            before=old[key]['row'] if key in old else ['']*21
-            after=cards[key]['row'] if key in cards else ['']*21
-            for field,a,b in zip(columns(),before,after,strict=True):
-                if a!=b:
-                    changes.append([key,roster['school'],field,a,b,*change_meta(roster,key,field)])
+    changes = compute_changes(previous, cards, roster) if previous else None
     if previous:
         base_tag = roster.get('revision_tag','学科复核').strip() or '学科复核'
         rev_tag = base_tag + ('_初判候选_' if fast and '初判候选' not in base_tag else '_')
@@ -405,7 +434,8 @@ if __name__=='__main__':
     args=parser.parse_args()
     try:
         if args.verify:
-            check=verify(args.root,args.out,args.vocab,fast=args.fast,strict_review=args.strict_review)
+            check=verify(args.root,args.out,args.vocab,previous=args.previous,
+                         fast=args.fast,strict_review=args.strict_review)
             print(check)
             raise SystemExit(3 if check['unresolved'] else 0)
         result=deliver(args.root,args.out,args.vocab,args.previous,fast=args.fast,strict_review=args.strict_review)
