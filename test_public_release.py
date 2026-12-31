@@ -1538,6 +1538,31 @@ class PublicReleaseTest(unittest.TestCase):
         with self.assertRaises(ValidationError):
             plan_from_roster(snap_new, roster_new, history, stage=self.root / 'nonexistent_stage')
 
+    def test_bracketed_obfuscated_email_extraction_and_false_positive_guards(self):
+        from collect import text_emails
+
+        self.assertEqual(text_emails('Email: {alice} @example.edu'), ['alice@example.edu'])
+        self.assertEqual(text_emails('Contact: {alice.smith}@cs.example.edu.'), ['alice.smith@cs.example.edu'])
+        self.assertEqual(text_emails('Mail: [bob] @ cs.example.edu'), ['bob@cs.example.edu'])
+        self.assertEqual(text_emails('Mail: {carol} [at] cs [dot] example [dot] edu'), ['carol@cs.example.edu'])
+        self.assertEqual(text_emails('Mail: dave @ {example.edu}'), ['dave@example.edu'])
+        self.assertEqual(text_emails('Mail: ({eve} @ {cs.example.edu})'), ['eve@cs.example.edu'])
+
+        # False-positive guards: plain prose with spaces around @, mismatched brackets, multi-user brace lists, assets
+        self.assertEqual(text_emails('Seminar @ cs.example.edu on Friday'), [])
+        self.assertEqual(text_emails('Broken: {alice] @example.edu'), [])
+        self.assertEqual(text_emails('Authors: {alice, bob} @example.edu'), [])
+        self.assertEqual(text_emails('Icon: {logo}@example.png'), [])
+
+        # End-to-end HTML extraction on a detail page
+        html = (
+            '<main><h1>Dr. Alice Bracket</h1><p class="job">Professor</p>'
+            '<p>Email: {alice} @example.edu</p>'
+            '<p>Her research focuses on distributed databases.</p></main>'
+        )
+        res = extract(html, 'https://example.edu/alice', re.compile(''), ['main', 'h1', '.job'], detail=True)
+        self.assertEqual(res['people'][0]['mailto'], ['alice@example.edu'])
+
     def test_doctor_readiness_check(self):
         report = doctor.check_environment()
         self.assertTrue(report['ok'])

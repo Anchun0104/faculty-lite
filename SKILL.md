@@ -53,7 +53,7 @@ python collect.py URL --html people.json --format json --out SNAP
 3. **模板与提取要点**：
    - `--template BLOCK NAME TITLE` 支持标签、多类名、ID、属性选择器（含引号内空格/逗号）、子代 `>`、后代与逗号并集。没有独立容器时，可将已确认的姓名标题同时作为容器和姓名选择器，程序会自动截取到下一同级或更高标题。
    - 详情页（`--detail`）会自动将个人简介中含明确本人研究陈述的段落前置纳入 `passages` 并过滤 `View Publications` 等空链接提示，大幅减少后续复核额外翻读全文的轮次。
-   - 邮箱提取自动支持 `mailto:`、Cloudflare `data-cfemail`、`data-u`/`data-d`（或 `data-user`/`data-domain` 明文/Base64 混淆）、纯文本及 `[at]/[dot]` 混淆地址，自动过滤静态资源文件名并排除无关标题区（如 `Colleagues`/`Team`/`Related`）；人员块内存在显式邮箱时优先采用显式邮箱。
+   - 邮箱提取自动支持 `mailto:`、Cloudflare `data-cfemail`、`data-u`/`data-d`（或 `data-user`/`data-domain` 明文/Base64 混淆）、纯文本、`[at]/[dot]` 及 `{user} @domain` / `[user] @domain` 括号包裹混淆地址，自动过滤静态资源文件名并排除无关标题区（如 `Colleagues`/`Team`/`Related`）；人员块内存在显式邮箱时优先采用显式邮箱。
    - 网络层自动处理 `gzip`/`deflate` 解压（上限 16 MB）与 BOM/`<meta charset>` 编码嗅探（`gb2312`/`gbk` 升级 `gb18030`，`iso-8859-1` 按 `cp1252`）；跨域名 `--workers N`（1–8）并发抓取时同域名仍严格串行限速。
    - 401/403 对从未成功过的主机或命中登录/验证页时立即停止同主机；已返回过 200 的主机仅封禁该失效 URL，连续达到 `--max-host-403`（默认 3）再熔断整站；429/503 记录等待时间；每地址每快照最多 3 次尝试；404 重试须显式加 `--retry-failed`。
    - **动态 JS 页与人工保存导入**：若公开页依赖前端 JS 渲染或对脚本弹人机验证，严禁脚本绕过；可使用无验证的正常浏览器渲染，或由用户本人在浏览器正常打开公开页另存为 HTML 后通过 `--html` 离线导入，或转查该校科研门户/ORCID 等其他公开渠道。

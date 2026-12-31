@@ -111,9 +111,11 @@ ASSET_EMAIL_TLD = {
     'zip', 'gz', 'tar', 'mp3', 'mp4', 'wav', 'avi', 'mov', 'woff', 'woff2', 'ttf', 'eot',
 }
 OBFUSCATED_EMAIL_RE = re.compile(
-    r'\b([A-Za-z0-9._%+-]+)'
-    r'(\s*(?:@|[\[\(\{]\s*(?:at|@)\s*[\]\)\}])\s*)'
-    r'((?:[A-Za-z0-9-]+(?:\.|\s*[\[\(\{]\s*(?:dot|\.)\s*[\]\)\}]\s*))+[A-Za-z]{2,})\b',
+    r'(?:(?P<lopen>[\{\[])\s*(?P<wlocal>[A-Za-z0-9._%+-]+)\s*(?P<lclose>[\}\]])|\b(?P<plocal>[A-Za-z0-9._%+-]+))'
+    r'(?P<at>\s*(?:@|[\[\(\{]\s*(?:at|@)\s*[\]\)\}])\s*)'
+    r'(?:(?P<dopen>[\{\[])\s*)?'
+    r'(?P<domain>(?:[A-Za-z0-9-]+(?:\.|\s*[\[\(\{]\s*(?:dot|\.)\s*[\]\)\}]\s*))+[A-Za-z]{2,})\b'
+    r'(?:\s*(?P<dclose>[\}\]]))?',
     re.I,
 )
 CONTACT_UNRELATED = re.compile(r'^(?:courses?|teaching|team|colleagues?|related|recommended|news)(?:\s|:|$)', re.I)
@@ -164,8 +166,18 @@ def decode_cfemail(encoded):
 
 def text_emails(value):
     found = [m for m in EMAIL_RE.findall(value or '') if is_valid_email(m)]
-    for local, at_tok, domain_part in OBFUSCATED_EMAIL_RE.findall(value or ''):
-        if any(ch in at_tok + domain_part for ch in '([{'):
+    pairs = {'{': '}', '[': ']'}
+    for match in OBFUSCATED_EMAIL_RE.finditer(value or ''):
+        lopen, lclose = match.group('lopen'), match.group('lclose')
+        dopen, dclose = match.group('dopen'), match.group('dclose')
+        if (lopen is not None) != (lclose is not None) or (lopen and pairs[lopen] != lclose):
+            continue
+        if (dopen is not None) != (dclose is not None) or (dopen and pairs[dopen] != dclose):
+            continue
+        local = match.group('wlocal') or match.group('plocal')
+        at_tok = match.group('at')
+        domain_part = match.group('domain')
+        if lopen or dopen or any(ch in at_tok + domain_part for ch in '([{'):
             domain = re.sub(r'\s*[\[\(\{]\s*(?:dot|\.)\s*[\]\)\}]\s*', '.', domain_part, flags=re.I)
             candidate = f'{local}@{domain}'
             if is_valid_email(candidate):
